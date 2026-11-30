@@ -1,2 +1,9 @@
 __pycache__/
 .venv/
+.env
+.env.*
+/save_dir/
+/validation-runs/
+/.cache/
+*.safetensors
+*.ckpt

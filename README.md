@@ -2,6 +2,18 @@
 
 This repository contains reference-preparation guidance and standalone research source for the Bark & Bake Hunyuan 3D 2.1 project. The preparation tool runs on CPU and does not require the Bark & Bake application or model weights.
 
+## Independent application preview
+
+The development branch includes an independently authored Gradio frontend. It starts without inference models, and can connect to a separately installed compatible Hunyuan ROCm worker.
+
+```sh
+python3.11 -m venv .venv
+.venv/bin/python -m pip install -r requirements-app.txt
+.venv/bin/python -m bark_and_bake
+```
+
+Open <http://127.0.0.1:7862>. See [installation and backend connection](docs/application-install.md), [architecture](docs/application-architecture.md), [backend interface](docs/backend-interface.md), [evaluation status](docs/application-validation.md), and [licenses](docs/application-licenses.md). The existing production app and launcher remain the validated default.
+
 ## How to use the tool
 
 1. **Prepare a still.** Use one complete subject on a reviewed straight-alpha PNG or an even `#00FF00` screen. Keep toes, ears, tails, and accessory tips in frame.

@@ -1,0 +1,30 @@
+name: Application CPU tests
+on:
+  push:
+    paths:
+      - 'bark_and_bake/**'
+      - 'scripts/watchdog.py'
+      - 'tests/**'
+      - 'requirements-app.txt'
+      - '.github/workflows/application-cpu.yml'
+  pull_request:
+    paths:
+      - 'bark_and_bake/**'
+      - 'scripts/watchdog.py'
+      - 'tests/**'
+      - 'requirements-app.txt'
+      - '.github/workflows/application-cpu.yml'
+permissions:
+  contents: read
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements-app.txt
+      - run: python -m unittest discover -s tests -v
+        env:
+          GRADIO_ANALYTICS_ENABLED: 'False'
