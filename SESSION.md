@@ -8,6 +8,7 @@
 - Added the reference, landmark, and ray reports, plus independent landmark and ray math and the Linux supervisor source.
 - Implemented typed generation and artifact interfaces, isolated Gradio sessions, a subprocess adapter for the existing guarded worker, original artwork, and the CPU regression suite.
 - Recorded the existing production snapshot, settings and three fixed reference hashes for paired evaluation.
+- Completed all three patched-frontend baseline generations. Each reimported with 160,000 textured triangles. The first independent-frontend generation acquired the shared lease after Arm A exited.
 
 ## Next
 

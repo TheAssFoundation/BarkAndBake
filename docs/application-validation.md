@@ -34,8 +34,20 @@ The shared lease verifies resource reclamation between heavyweight requests. Cei
 
 ## Results and acceptance
 
-First completed baseline row: Girl with a Pearl Earring produced **246,267 vertices / 492,538 raw triangles** and a **160,000-triangle** textured asset. Blender reimport kept all 160,000; the two embedded maps were lossless 4096×4096 PNGs. Strict coverage was **93.64%**, same-face **1.50%**, targeted **4.33%**, and unresolved **0.53%**. The engine took **848.0 s**; API wall time was **1,023.7 s**, including waiting for the previous owner's lease. Peak measured system RAM was **31,954 MiB**, worker-cgroup RAM **21,793 MiB**, graphics-inclusive VRAM **11,482 MiB**, and swap traffic **19 MiB in / 554 MiB out**. Prepared-byte and actual latent observers were present. This is a baseline receipt, not an A/B result.
+### Arm A — patched frontend
+
+| Fixture | Raw vertices / triangles | Textured triangles on Blender reimport | Strict / same-face / targeted / unresolved | Engine / API time (s) |
+| --- | ---: | ---: | --- | ---: |
+| Girl with a Pearl Earring | 246,267 / 492,538 | 160,000 | 93.64% / 1.50% / 4.33% / 0.53% | 848.0 / 1,023.7 |
+| Crested bird | 287,400 / 576,296 | 160,000 | 50.38% / 6.24% / 11.58% / 31.81% | 970.0 / 977.5 |
+| Backlit portrait | 276,492 / 554,356 | 160,000 | 75.94% / 8.07% / 9.64% / 6.35% | 950.8 / 958.3 |
+
+Each baseline report recorded a 4096×4096 atlas and the actual prepared RGB, alpha, shape latent, and three or four paint batches. Blender reimport did not require an exact-duplicate retry. The higher API time for the painting includes waiting for the preceding lease owner. Across these three runs, the measured peaks ranged from **31,398–32,340 MiB system RAM**, **21,793–27,484 MiB worker-cgroup RAM**, and **11,482–12,654 MiB graphics-inclusive VRAM**. Swap traffic varied by run: **19/554**, **30/77**, and **2/3 MiB** in/out respectively.
+
+### Arm B — independent frontend
+
+Arm A exited before the independent frontend started. The first matching textured request in Arm B acquired the shared lease. Numerical and visual comparisons require completed Arm B receipts.
 
 A disconnected independent frontend started in its real systemd scope and measured **156 MiB RSS** with no AMDGPU device descriptors. The original frontend process was sampled at **1,161 MiB RSS** while its separate worker was busy, so these are different conditions and do not establish an idle-to-idle performance ratio. Building the actual Gradio configuration loaded neither Torch nor the shape backend, and distinct Gradio `SessionState` instances received distinct tokens. Startup failed explicitly with an isolated, unavailable user bus and did not start an unguarded frontend. These observations do not qualify active cancellation, forced termination, KDE responsiveness, or exact resource-envelope equivalence.
 
-The report intentionally does not infer parity from the shared worker or from test doubles. Publication and launcher replacement are blocked on six complete runs, exact or explained output differences, actual lifecycle and material regressions, and review of the remaining distribution boundaries. Arm B is scheduled after Arm A exits; both use a separate private save root. Comparison artifacts are produced after both arms, excluding any unpublished runs.
+The report intentionally does not infer parity from the shared worker or from test doubles. Publication and launcher replacement are blocked on six complete runs, exact or explained output differences, actual lifecycle and material regressions, and review of the remaining distribution boundaries. The two arms use separate private save directories. Comparison artifacts are produced after both arms, excluding any unpublished runs.
