@@ -18,6 +18,7 @@ from bark_and_bake.models import BackendError, Cancelled, Capabilities, Generati
 from bark_and_bake.reference import bark_animation, key_image
 from bark_and_bake.storage import AssetStorage
 from bark_and_bake.ui import MainWindow
+from hy3dpaint.host_memory import GIB, HostSample, ResourceLimit, launch_limits
 
 
 class ControllableBackend:
@@ -142,13 +143,35 @@ class ApplicationTests(unittest.TestCase):
             self.assertGreater(animation.n_frames, 4)
 
     def test_gradio_api_and_disconnected_controls(self):
+        from gradio.state_holder import SessionState
+
         controller = SessionController(DisconnectedBackend(), self.storage)
         ui = MainWindow(controller, "test").build()
         endpoints = {dep["api_name"] for dep in ui.get_config_file()["dependencies"]}
         self.assertTrue({"generate_shape", "generate_textured", "prepare_reference", "cancel_current",
                          "new_generation", "review_blender_finishing", "transform_export"} <= endpoints)
+        state_id = next(row["id"] for row in ui.get_config_file()["components"] if row["type"] == "state")
+        self.assertNotEqual(SessionState(ui)[state_id].token, SessionState(ui)[state_id].token)
         with self.assertRaisesRegex(BackendError, "support"):
             controller.run(self.page, self.request, lambda *_: None)
+
+    def test_missing_upscaler_fails_before_launch(self):
+        entry = self.root / "gradio_app.py"
+        entry.touch()
+        worker = HunyuanWorker(HunyuanConfig(entry, Path("/usr/bin/python3"), None, self.root / "art"),
+                               self.storage, self.root / "jobs")
+        request = replace(self.request, operation=Operation.TEXTURED)
+        with self.assertRaisesRegex(BackendError, "RealESRGAN checkpoint is missing"):
+            worker.run(request, Event(), lambda *_: None)
+        self.assertEqual(list(worker.queue_root.iterdir()), [])
+
+    def test_insufficient_ram_uses_existing_guard(self):
+        from inspect import signature
+
+        arguments = {name: 0 for name in signature(HostSample).parameters}
+        arguments.update(total=64 * GIB, available=2 * GIB)
+        with self.assertRaises(ResourceLimit):
+            launch_limits(HostSample(**arguments))
 
 
 if __name__ == "__main__":

@@ -83,16 +83,26 @@ def run_metadata(root):
     glbs = {name: glb_contents(root / name) for name in ("textured_mesh.glb", "reconstructed/textured_mesh.glb")
             if (root / name).is_file()}
     stable_coverage = {key: item for key, item in report.get("uv_bake", {}).items()
-                       if any(part in key for part in ("coverage", "unresolved", "targeted", "trusted", "recover"))
+                       if any(part in key for part in ("coverage", "unresolved", "targeted", "trusted", "recover",
+                                                       "same_face", "selected_views", "texture_size", "enhancement_tile"))
                        and "seconds" not in key}
+    shape_latents = report.get("ab_shape_latents")
+    paint_latents = report.get("ab_paint_latents")
+
+    def sampling(record):
+        if record is None:
+            return None
+        return {key: value for key, value in record.items() if not key.startswith("torch_")}
+
     return {
         "geometry": mesh, "images": images, "glb": glbs, "coverage": stable_coverage,
         "settings": report.get("params"), "model": report.get("model"),
         "prepared_bytes": report.get("ab_conditioning"),
-        "shape_latents": report.get("ab_shape_latents"),
-        "paint_latents": report.get("ab_paint_latents"),
+        "shape_latents": sampling(shape_latents),
+        "paint_latents": [sampling(latent) for latent in paint_latents] if paint_latents is not None else None,
     }, {"time": report.get("time"), "memory": report.get("memory"),
-        "mesh_export_validation": report.get("mesh_export")}
+        "mesh_export_validation": report.get("mesh_export"),
+        "observed_shape_rng": shape_latents, "observed_paint_rng": paint_latents}
 
 
 def compare(first: Path, second: Path) -> dict:
@@ -100,8 +110,13 @@ def compare(first: Path, second: Path) -> dict:
     b, b_runtime = run_metadata(second)
     equality = {name: a[name] == b[name] for name in a}
     observed = all(a.get(name) and b.get(name) for name in ("prepared_bytes", "shape_latents", "paint_latents"))
+    limit_keys = ("worker_ram_high_mib", "worker_ram_max_mib", "worker_swap_max_mib", "allocator_cap_mib")
+    limits = {key: [runtime["memory"].get(key) if runtime["memory"] else None for runtime in (a_runtime, b_runtime)]
+              for key in limit_keys}
     return {"exact_fields": equality, "matched_latents_observed": bool(observed),
             "strict_parity": bool(observed and all(equality.values())),
+            "effective_resource_limits": limits,
+            "effective_resource_limits_equal": all(x is not None and x == y for x, y in limits.values()),
             "baseline": a, "candidate": b, "baseline_runtime": a_runtime, "candidate_runtime": b_runtime}
 
 
