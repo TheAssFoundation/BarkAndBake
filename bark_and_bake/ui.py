@@ -229,7 +229,7 @@ class MainWindow:
                                 material_maps = gr.DownloadButton(label="Unreal maps and masks")
                             material_report = gr.JSON(label="Material review")
                         with gr.Tab("Blender finishing · Beta"):
-                            finishing_asset = gr.Dropdown(choices=self.controller.storage.choices(textured_only=True),
+                            finishing_asset = gr.Dropdown(choices=self.controller.storage.choices(needs_reference=True),
                                                           label="Saved textured asset")
                             inspect = gr.Checkbox(False, label="Inspect in Blender · Beta")
                             clean = gr.Checkbox(False, label="Exact duplicate cleanup · Beta")
@@ -249,7 +249,7 @@ class MainWindow:
             def refresh():
                 return (gr.update(choices=self.controller.storage.choices()),
                         gr.update(choices=self.controller.storage.choices(textured_only=True)),
-                        gr.update(choices=self.controller.storage.choices(textured_only=True)))
+                        gr.update(choices=self.controller.storage.choices(needs_reference=True)))
 
             reload_targets = [saved, material_asset, finishing_asset]
             reload_saved.click(refresh, outputs=reload_targets, queue=False, api_visibility="private")

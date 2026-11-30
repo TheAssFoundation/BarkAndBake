@@ -6,7 +6,7 @@ import fcntl
 from pathlib import Path
 from secrets import token_hex
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
 import gradio as gr
 import uvicorn
 
@@ -26,6 +26,32 @@ class Application:
         self.controller = SessionController(self.backend, self.storage)
         self.dark = dark
 
+    def web_app(self, window: MainWindow) -> FastAPI:
+        ui = window.build()
+        ui.queue(default_concurrency_limit=8, max_size=24)
+        app = FastAPI()
+        cache = Path(gr.utils.get_upload_folder()).resolve()
+
+        @app.middleware("http")
+        async def cached_files_only(request: Request, call_next):
+            path = request.url.path
+            for prefix in ("/gradio_api/file=", "/gradio_api/file/"):
+                if path.startswith(prefix):
+                    try:
+                        target = Path(path.removeprefix(prefix)).resolve()
+                    except (OSError, RuntimeError, ValueError):
+                        return Response(status_code=403)
+                    if not target.is_relative_to(cache):
+                        return Response(status_code=403)
+                    break
+            return await call_next(request)
+
+        # Gradio copies approved component outputs into its private cache.
+        # Its HTTP route must not also serve the original save root.
+        return gr.mount_gradio_app(app, ui, "/", max_file_size=UPLOAD_LIMIT,
+                                   allowed_paths=[str(self.storage.root)], blocked_paths=[str(self.state)],
+                                   theme=window.theme, css=window.css)
+
     def run(self, host: str, port: int) -> None:
         lockfile = self.state / "instance.lock"
         with lockfile.open("a") as lock:
@@ -43,11 +69,7 @@ class Application:
                 preference_key.touch(mode=0o600)
                 preference_key.write_text(token_hex(32))
             window = MainWindow(self.controller, preference_key.read_text(), dark=self.dark)
-            ui = window.build()
-            ui.queue(default_concurrency_limit=8, max_size=24)
-            app = gr.mount_gradio_app(FastAPI(), ui, "/", max_file_size=UPLOAD_LIMIT,
-                                      allowed_paths=[str(self.storage.root)], blocked_paths=[str(self.state)],
-                                      theme=window.theme, css=window.css)
+            app = self.web_app(window)
             try:
                 uvicorn.run(app, host=host, port=port, access_log=False)
             finally:

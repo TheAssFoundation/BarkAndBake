@@ -127,11 +127,13 @@ def main(command):
         worker = worker[1:]
     if not worker:
         parser.error("No inference worker command supplied.")
-    if options.frontend and not (
-        worker[:3] == ["nice", "-n", "5"]
-        and worker[4:8] == ["-u", "-m", "bark_and_bake", "--scoped"]
-    ):
-        parser.error("Only the model-free Bark & Bake GUI may use the frontend scope.")
+    if options.frontend:
+        independent = worker[4:8] == ["-u", "-m", "bark_and_bake", "--scoped"]
+        legacy = worker[4:7] == ["-u", "gradio_app.py", "--idle-gui"] and not any(
+            arg.split("=")[0] in ("--generate-image", "--worker-request") for arg in worker[7:]
+        )
+        if worker[:3] != ["nice", "-n", "5"] or not (independent or legacy):
+            parser.error("Only an idle Bark & Bake GUI may use the frontend scope.")
     if options.frontend_scope:
         from hy3dpaint.host_memory import current_cgroup
 

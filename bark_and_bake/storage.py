@@ -67,14 +67,26 @@ class AssetStorage:
         except (OSError, ValueError):
             return {}
 
-    def choices(self, *, textured_only: bool = False) -> list[tuple[str, str]]:
+    def verify_textured_input(self, asset: SavedAsset, *, needs_reference: bool = False) -> None:
+        if asset.textured is None:
+            raise ValueError("Choose a saved textured asset.")
+        try:
+            self.owned_file(asset.directory / "textured_mesh.obj")
+            if needs_reference:
+                self.owned_file(asset.directory / "reference.png")
+        except (OSError, ValueError) as error:
+            details = "OBJ and reference PNG" if needs_reference else "source OBJ"
+            raise ValueError(f"The saved textured asset is missing its {details}.") from error
+
+    def choices(self, *, textured_only: bool = False, needs_reference: bool = False) -> list[tuple[str, str]]:
         assets = []
         for directory in self.root.iterdir():
             try:
                 asset = self.lookup(directory.name)
-                if not textured_only or asset.textured:
-                    label = f"{asset.name} · {asset.id[:8]}" if asset.name != asset.id else asset.id
-                    assets.append((directory.stat().st_mtime_ns, label, asset.id))
+                if textured_only or needs_reference:
+                    self.verify_textured_input(asset, needs_reference=needs_reference)
+                label = f"{asset.name} · {asset.id[:8]}" if asset.name != asset.id else asset.id
+                assets.append((directory.stat().st_mtime_ns, label, asset.id))
             except (OSError, ValueError):
                 continue
         return [(label, asset_id) for _, label, asset_id in sorted(assets, reverse=True)]

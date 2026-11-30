@@ -156,6 +156,8 @@ class ExportRequest:
     def validate(self) -> None:
         if self.file_type not in {"glb", "obj", "ply", "stl"}:
             raise ValueError("Choose GLB, OBJ, PLY or STL.")
+        if self.include_texture and self.file_type not in {"glb", "obj"}:
+            raise ValueError("Choose GLB or OBJ when including textures. PLY and STL export geometry.")
         if self.include_texture and self.textured is None:
             raise ValueError("Choose a textured result before exporting textures.")
         if self.simplify:

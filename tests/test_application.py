@@ -5,16 +5,23 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
 
+from fastapi.testclient import TestClient
 from PIL import Image
 
+from bark_and_bake.application import Application
 from bark_and_bake.backends import DisconnectedBackend, HunyuanConfig, HunyuanWorker, read_record
 from bark_and_bake.controller import Session, SessionController
-from bark_and_bake.models import BackendError, Cancelled, Capabilities, GenerationRequest, Operation, Result, ShapeSettings
+from bark_and_bake.models import (
+    BackendError, Cancelled, Capabilities, ExportRequest, GenerationRequest, Operation, Result, ShapeSettings,
+)
 from bark_and_bake.reference import bark_animation, key_image
 from bark_and_bake.storage import AssetStorage
 from bark_and_bake.ui import MainWindow
@@ -108,6 +115,13 @@ class ApplicationTests(unittest.TestCase):
         (folder / "white_mesh.glb").write_bytes(b"data")
         (folder / "generation_report.json").write_text('{"asset_name":"Previously saved"}')
         self.assertEqual(self.storage.choices(), [("Previously saved · old", "old")])
+        (folder / "textured_mesh.glb").touch()
+        self.assertFalse(self.storage.choices(textured_only=True))
+        (folder / "textured_mesh.obj").touch()
+        self.assertTrue(self.storage.choices(textured_only=True))
+        self.assertFalse(self.storage.choices(needs_reference=True))
+        (folder / "reference.png").touch()
+        self.assertTrue(self.storage.choices(needs_reference=True))
         bad = self.root / "outside"
         bad.write_text("outside")
         (folder / "secret.glb").symlink_to(bad)
@@ -142,6 +156,23 @@ class ApplicationTests(unittest.TestCase):
         with Image.open(self.root / "art/chihuahua-angry.gif") as animation:
             self.assertGreater(animation.n_frames, 4)
 
+    def test_http_file_route_serves_gradio_cache_only(self):
+        application = Application(self.storage.root, self.root / "state", None)
+        cache = self.root / "gradio"
+        cache.mkdir()
+        original = application.storage.root / "unpublished.glb"
+        internal = application.state / "request.json"
+        cached = cache / "visible.glb"
+        for path in (original, internal, cached):
+            path.write_bytes(b"test")
+        with patch.dict(os.environ, {"GRADIO_TEMP_DIR": str(cache)}):
+            app = application.web_app(MainWindow(application.controller, "test"))
+            with TestClient(app) as client:
+                self.assertEqual(client.get(f"/gradio_api/file={cached}").content, b"test")
+                for path in (original, internal):
+                    for route in ("file=", "file/"):
+                        self.assertEqual(client.get(f"/gradio_api/{route}{path}").status_code, 403)
+
     def test_gradio_api_and_disconnected_controls(self):
         from gradio.state_holder import SessionState
 
@@ -164,6 +195,37 @@ class ApplicationTests(unittest.TestCase):
         with self.assertRaisesRegex(BackendError, "RealESRGAN checkpoint is missing"):
             worker.run(request, Event(), lambda *_: None)
         self.assertEqual(list(worker.queue_root.iterdir()), [])
+
+    def test_automatic_materials_keep_the_original_and_reconstructed_downloads(self):
+        worker = HunyuanWorker(HunyuanConfig(self.root / "unused.py", Path("/usr/bin/python3"),
+                                           None, self.root / "art"), self.storage, self.root / "jobs")
+        request = replace(self.request, operation=Operation.TEXTURED, reconstruct=True, name="Automatic")
+        self.assertEqual(worker._values(request)[13:15], [True, "Automatic"])
+        original = self.storage.root / "textured_mesh.glb"
+        raw = original.with_name("white_mesh.glb")
+        reconstructed = self.storage.root / "reconstructed/textured_mesh.glb"
+        package = reconstructed.with_name("unreal_materials.zip")
+        reconstructed.parent.mkdir()
+        for path in (original, raw, reconstructed, package):
+            path.touch()
+        result = worker._decode(Operation.TEXTURED, [None, {"value": str(reconstructed)}, None, {},
+                                                     1234, str(original), str(package)])
+        self.assertEqual((result.preview, result.original, result.package), (reconstructed, original, package))
+
+    def test_textured_obj_exports_companions_and_uses_textured_preview(self):
+        worker = HunyuanWorker(HunyuanConfig(self.root / "unused.py", Path("/usr/bin/python3"),
+                                           None, self.root / "art"), self.storage, self.root / "jobs")
+        companions = ("material.mtl", "paint map.png")
+        for path in ("white_mesh.glb", "textured_mesh.glb", "textured_mesh.obj", *companions):
+            (self.storage.root / path).touch()
+        export = self.storage.root / "textured_mesh.obj"
+        result = worker._decode(Operation.EXPORT, [None, {"value": str(export)}])
+        self.assertEqual(result.export, export.with_suffix(".zip"))
+        self.assertEqual(result.preview, export.with_suffix(".glb"))
+        with ZipFile(result.export) as archive:
+            self.assertEqual(set(archive.namelist()), {export.name, *companions})
+        with self.assertRaisesRegex(ValueError, "PLY and STL"):
+            ExportRequest(export, export, "stl", include_texture=True).validate()
 
     def test_insufficient_ram_uses_existing_guard(self):
         from inspect import signature

@@ -28,6 +28,8 @@ Use absolute paths and keep state and saves in separate directories. Use a new e
 4. Fullscreen barking uses the independent generated dog animation, not the inherited GIF. It requires the backend's optional Qt runtime and a desktop display. Escape dismisses it without canceling the job.
 5. **Cancel this page's job** requests cancellation for this page only. **NEW GENERATION** asks before cancelling an outstanding job and waits for verified cleanup.
 
+Export textures as GLB for embedded maps or as OBJ for an archive containing the mesh, MTL, and external maps. Unpack the OBJ archive together before importing it. GLB, OBJ, PLY, and STL support raw geometry export and simplification.
+
 For CPU development:
 
 ```sh

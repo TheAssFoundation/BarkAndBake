@@ -10,10 +10,12 @@ import shutil
 import signal
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic
 from typing import Callable, Protocol
 from uuid import uuid4
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 from PIL import Image
 
@@ -114,13 +116,14 @@ class HunyuanWorker:
                 source = request.uploaded
                 if not source.is_file() or source.suffix.lower() != ".glb" or source.stat().st_size > UPLOAD_LIMIT:
                     raise ValueError("Choose an available GLB under 192 MiB.")
-            elif not self.storage.lookup(request.saved_id).textured:
-                raise ValueError("Choose a saved textured asset or upload a GLB.")
+            else:
+                self.storage.verify_textured_input(self.storage.lookup(request.saved_id))
             return [None if request.uploaded else request.saved_id,
                     str(request.uploaded) if request.uploaded else None, request.image, request.name]
         if isinstance(request, FinishingRequest):
-            if not request.inspect or not self.storage.lookup(request.saved_id).textured:
+            if not request.inspect:
                 raise ValueError("Enable inspection and choose a saved textured asset.")
+            self.storage.verify_textured_input(self.storage.lookup(request.saved_id), needs_reference=True)
             return [request.saved_id, request.inspect, request.cleanup]
         if isinstance(request, ExportRequest):
             request.validate()
@@ -168,8 +171,30 @@ class HunyuanWorker:
         destination = path(values[1])
         if destination.suffix == ".glb":
             return Result(preview=destination, export=destination)
-        preview = destination.parent / "white_mesh.glb"
+        preview = destination.with_suffix(".glb")
+        if destination.name == "textured_mesh.obj":
+            destination = self._pack_obj(destination)
         return Result(preview=path(preview) if preview.is_file() else None, export=destination)
+
+    def _pack_obj(self, obj: Path) -> Path:
+        # The backend creates a separate directory for each export. Download
+        # the OBJ with its companion MTL and image files so material links work
+        # after the bundle is unpacked.
+        companion_types = {".mtl", ".png", ".jpg", ".jpeg", ".webp"}
+        companions = sorted(path for path in obj.parent.iterdir()
+                            if path.is_file() and path.suffix.lower() in companion_types)
+        if not any(path.suffix.lower() == ".mtl" for path in companions):
+            raise ValueError("The textured OBJ is missing its material file.")
+        destination = obj.with_suffix(".zip")
+        with TemporaryDirectory(dir=obj.parent, prefix=".obj-bundle-") as temporary:
+            staged = Path(temporary) / destination.name
+            with ZipFile(staged, "w") as archive:
+                for path in (obj, *companions):
+                    source = self.storage.owned_file(path)
+                    compression = ZIP_DEFLATED if source.suffix.lower() in {".obj", ".mtl"} else ZIP_STORED
+                    archive.write(source, arcname=source.name, compress_type=compression)
+            staged.replace(destination)
+        return self.storage.owned_file(destination)
 
     def _discard(self, folder: Path) -> None:
         record = folder / "outputs.json"

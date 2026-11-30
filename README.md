@@ -4,7 +4,7 @@ This repository contains reference-preparation guidance and standalone research 
 
 ## Independent application preview
 
-The development branch includes an independently authored Gradio frontend. It starts without inference models, and can connect to a separately installed compatible Hunyuan ROCm worker.
+This repository includes an independently authored Gradio frontend. It starts without inference models and connects to a separately installed compatible Hunyuan ROCm worker. On the tested ROCm setup, all three A/B pairs matched across geometry, textures, coverage, and rendered views.
 
 ```sh
 python3.11 -m venv .venv
