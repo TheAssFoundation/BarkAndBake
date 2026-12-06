@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Run a native CLI inside a verified worker scope; sample the desktop's VRAM."""
 
-from collections import Counter
 from io import BytesIO
 import json
 import os
@@ -19,14 +18,16 @@ from PIL import Image
 
 from bark_and_bake.guarded_job import read_record
 from bark_and_bake.native_progress import NativeProgress
-from bark_and_bake.reference import UPLOAD_LIMIT
 from hy3dpaint.host_memory import MIB, ResourceLimit, required_worker_scope
-from hy3dpaint.residency import write_json
+from hy3dpaint.residency import vram_users, write_json
 
 
 RECOVERY_STATS = re.compile(r"  surface recovery: direct=(\d+) recovered=(\d+) weak=(\d+) unresolved=(\d+)")
 NORMAL_STATS = re.compile(r"  normal bake: (\d+) texels \((\d+) no facing shell hit within radius -> flat, "
                           r"(\d+) hemisphere flips\) in [\d.]+s")
+NATIVE_GLB_LIMIT = 1024 * MIB
+PREVIEW_GLB_LIMIT = 192 * MIB
+TOPOLOGY_ELEMENT_LIMIT = 2_000_000
 
 
 def surface_detail_report(log_path, normal_map):
@@ -55,44 +56,6 @@ def amd_counter():
     if len(devices) != 1:
         raise ResourceLimit("The experimental native adapter requires one visible AMD PCI VRAM counter.")
     return devices.pop()
-
-
-def vram_users(pci_device, proc_root=Path("/proc")):
-    """Estimate VRAM held by this user's visible AMD DRM clients."""
-    usage = Counter()
-    clients = set()
-    try:
-        processes = list(proc_root.iterdir())
-    except OSError:
-        return usage
-    for process in processes:
-        if not process.name.isdecimal():
-            continue
-        try:
-            if process.stat().st_uid != os.getuid():
-                continue
-            name = re.sub(r"[^a-zA-Z0-9_.+ -]", "?", (process / "comm").read_text(errors="replace").strip())
-            descriptors = list((process / "fdinfo").iterdir())
-        except OSError:
-            continue
-        for descriptor in descriptors:
-            try:
-                fields = {key: value.strip() for key, _, value in
-                          (line.partition(":") for line in descriptor.read_text(errors="replace").splitlines())}
-                client = fields.get("drm-client-id")
-                if (fields.get("drm-driver") != "amdgpu" or fields.get("drm-pdev") != pci_device
-                        or client is None or client in clients):
-                    continue
-                memory = fields.get("drm-resident-vram", fields.get("drm-memory-vram", "0 KiB"))
-                amount, unit = memory.split()
-                kib = int(amount)
-                if unit != "KiB" or kib <= 0:
-                    continue
-            except (OSError, ValueError):
-                continue
-            clients.add(client)
-            usage[name or "Unknown app"] += kib * 1024
-    return usage
 
 
 def vram_admission_error(counter, total, free, working, reserve):
@@ -124,8 +87,8 @@ def read_accessor(stream, data, bin_start, bin_size, index, kind, components):
             or view.get("byteStride", row) != row or length <= 0 or offset < 0 or view_offset < 0
             or offset + length > view["byteLength"] or view_offset + view["byteLength"] > bin_size):
         raise ValueError("The native GLB has an invalid geometry buffer.")
-    stream.seek(bin_start + view_offset + offset)
-    return np.frombuffer(stream.read(length), dtype=element)
+    return np.memmap(stream, dtype=element, mode="r", offset=bin_start + view_offset + offset,
+                     shape=(accessor["count"] * components,))
 
 
 def topology_report(vertices, faces):
@@ -164,11 +127,15 @@ def topology_report(vertices, faces):
 def mesh_report(path, atlas):
     reports = {}
     with path.open("rb") as stream:
+        actual_size = os.fstat(stream.fileno()).st_size
+        if actual_size > NATIVE_GLB_LIMIT:
+            raise ValueError(f"The native GLB is {actual_size / MIB:,.0f} MiB; "
+                             f"generated GLBs are limited to {NATIVE_GLB_LIMIT // MIB:,} MiB.")
         magic, version, size = struct.unpack("<4sII", stream.read(12))
         length, kind = struct.unpack("<I4s", stream.read(8))
-        if (magic != b"glTF" or version != 2 or size != path.stat().st_size or size > UPLOAD_LIMIT
+        if (magic != b"glTF" or version != 2 or size != actual_size or length + 28 > size
                 or kind != b"JSON" or not 0 < length <= 16 * MIB):
-            raise ValueError("The native engine returned an invalid or oversized GLB.")
+            raise ValueError("The native GLB has an invalid header or JSON chunk.")
         data = json.loads(stream.read(length))
         bin_size, bin_kind = struct.unpack("<I4s", stream.read(8))
         bin_start = stream.tell()
@@ -179,18 +146,22 @@ def mesh_report(path, atlas):
             raise ValueError("The native GLB must be self-contained.")
         primitives = [p for mesh in data["meshes"] for p in mesh["primitives"]]
         positions, triangles = [], []
-        vertex_offset = 0
+        vertex_count = face_count = 0
         for primitive in primitives:
             if primitive.get("mode", 4) != 4:
                 continue
             vertices = read_accessor(stream, data, bin_start, bin_size,
                                      primitive["attributes"]["POSITION"], "VEC3", 3).reshape(-1, 3)
             indices = read_accessor(stream, data, bin_start, bin_size, primitive["indices"], "SCALAR", 1)
-            if indices.size % 3 or indices.max() >= len(vertices) or not np.isfinite(vertices).all():
+            if indices.size % 3 or indices.max() >= len(vertices):
                 raise ValueError("The native GLB has invalid triangle geometry.")
+            for start in range(0, len(vertices), 262_144):
+                if not np.isfinite(vertices[start:start + 262_144]).all():
+                    raise ValueError("The native GLB has non-finite vertex positions.")
             positions.append(vertices)
-            triangles.append(indices.astype(np.int64).reshape(-1, 3) + vertex_offset)
-            vertex_offset += len(vertices)
+            triangles.append((indices.reshape(-1, 3), vertex_count))
+            vertex_count += len(vertices)
+            face_count += indices.size // 3
         if not triangles:
             raise ValueError("The native GLB has no valid triangle mesh.")
         if atlas:
@@ -211,16 +182,28 @@ def mesh_report(path, atlas):
                 view = data["bufferViews"][image["bufferView"]]
                 offset, length = view.get("byteOffset", 0), view["byteLength"]
                 if (image["mimeType"] != "image/png" or view.get("buffer", 0) != 0
-                        or offset < 0 or length < 24 or offset + length > bin_size):
+                        or offset < 0 or not 24 <= length <= 128 * MIB or offset + length > bin_size):
                     raise ValueError("Native PBR maps must be embedded PNGs.")
                 stream.seek(bin_start + offset)
                 with Image.open(BytesIO(stream.read(length))) as map_image:
                     if map_image.format != "PNG" or map_image.size != (atlas, atlas):
                         raise ValueError("A native PBR map did not match the requested atlas size.")
                     map_image.verify()
-    faces = np.concatenate(triangles)
-    return {"number_of_faces": len(faces), "mesh_topology": topology_report(np.concatenate(positions), faces),
-            **reports}
+    dense = max(vertex_count, face_count) > TOPOLOGY_ELEMENT_LIMIT
+    if dense:
+        topology = {"status": "skipped", "edge_watertight": None,
+                    "reason": f"Exact topology analysis is limited to {TOPOLOGY_ELEMENT_LIMIT:,} vertices and triangles."}
+    else:
+        faces = np.concatenate([indices.astype(np.int64) + offset for indices, offset in triangles])
+        topology = topology_report(np.concatenate(positions), faces)
+    return {"number_of_faces": face_count, "number_of_vertices": vertex_count, "glb_size_bytes": size,
+            "previewable": not dense and size <= PREVIEW_GLB_LIMIT, "mesh_topology": topology, **reports}
+
+
+def checked_geometry(folder, report):
+    if report["mesh_topology"].get("status") == "skipped":
+        return {"status": "skipped", "reason": "The full-resolution mesh was saved without the Blender closing pass because it exceeds the topology budget."}
+    return closed_geometry(folder)
 
 
 def closed_geometry(folder):
@@ -316,7 +299,7 @@ def execute(record, folder):
             report["surface_detail"] = surface_detail_report(log_path, report.get("normal_map_size"))
         if record.get("close_geometry"):
             update(.95, "Close and verify separate TRELLIS.2 geometry")
-            report["geometry_finish"] = closed_geometry(folder)
+            report["geometry_finish"] = checked_geometry(folder, report)
         report.update(time_seconds=monotonic() - started, peak_sampled_pci_vram_mib=peak // MIB,
                       worker_ram_peak_mib=int((scope / "memory.peak").read_text()) // MIB)
         write_json(folder / "response.json", {"result": [report]})

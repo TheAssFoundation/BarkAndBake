@@ -19,8 +19,14 @@ from bark_and_bake.guarded_job import read_record
 from bark_and_bake.image_attention import install_z_image_attention
 from bark_and_bake.image_models import ImageModelLibrary, validate_settings
 from bark_and_bake.native_runner import amd_counter, vram_admission_error
-from hy3dpaint.host_memory import GIB, MIB, HostBudget, ResourceLimit, gpu_allocator_budget, gpu_limits, host_sample
+from hy3dpaint.host_memory import (
+    GIB, MIB, GPU_DRIVER_MARGIN_BYTES, HostBudget, ResourceLimit, gpu_allocator_budget, gpu_limits, host_sample,
+)
 from hy3dpaint.residency import write_json
+
+
+IMAGE_GPU_HEADROOM = 512 * MIB
+QWEN_PIPELINES = ("QwenImagePipeline", "QwenImageEditPlusPipeline")
 
 
 @contextmanager
@@ -29,7 +35,8 @@ def sample_resources(host, counter, reserve, trace):
     before = host_sample()
     total = int(counter.with_name("mem_info_vram_total").read_text())
     stats = {"gpu_baseline_bytes": int(counter.read_text()), "host_swap_baseline_bytes": before.swap_used,
-             "adapter_total_bytes": total, "desktop_reserve_bytes": reserve}
+             "adapter_total_bytes": total, "desktop_reserve_bytes": reserve,
+             "gpu_guard_bytes": reserve + IMAGE_GPU_HEADROOM}
 
     def sample():
         device = int(counter.read_text())
@@ -44,8 +51,10 @@ def sample_resources(host, counter, reserve, trace):
         }
         for name, amount in readings.items():
             stats[name] = max(amount, stats.get(name, 0))
-        if total - device < reserve:
-            stats["desktop_reserve_breached"] = True
+        if stats.get("decode_device") != "cpu" and total - device < stats["gpu_guard_bytes"]:
+            stats["gpu_guard_tripped"] = True
+            if total - device < reserve:
+                stats["desktop_reserve_breached"] = True
             (host.control / "abort").touch()
 
     def watch():
@@ -53,7 +62,7 @@ def sample_resources(host, counter, reserve, trace):
         while not done.wait(.25):
             try:
                 sample()
-                if monotonic() >= next_log or stats.get("desktop_reserve_breached"):
+                if monotonic() >= next_log or stats.get("gpu_guard_tripped"):
                     write_json(trace, {"kind": "image worker peaks", **stats})
                     next_log = monotonic() + 2
             except OSError:
@@ -131,18 +140,80 @@ def load_pipeline(model, settings, dtype, device, progress):
                 apply_group_offloading(component, onload_device=device, offload_type="leaf_level")
             supplied[name] = component
     pipeline = cls.from_pretrained(model.path, **options, **supplied)
+    if model.profile.pipeline == "Flux2KleinPipeline":
+        # Klein only uses the Qwen backbone's hidden states. Offload its
+        # actual block layers, and skip the unused vocabulary projection.
+        pipeline.register_modules(text_encoder=pipeline.text_encoder.model)
     if offload == "model":
         pipeline.enable_model_cpu_offload(device=device)
+        from accelerate.hooks import remove_hook_from_module
+        remove_hook_from_module(pipeline.vae, recurse=True)
     elif offload == "blocks":
-        pipeline.enable_group_offload(onload_device=device, offload_type="block_level", num_blocks_per_group=1,
-                                      exclude_modules=["vae"])
-    if offload in ("blocks", "disk") and settings["vae_device"] == "gpu":
-        # Its encode/decode entry points are not regular model forwards.
-        pipeline.vae.to(device)
+        # Diffusers puts excluded modules on the GPU. Keep the VAE on the
+        # CPU explicitly and attach the same offload hooks to the other models.
+        options = dict(onload_device=device, offload_type="block_level", num_blocks_per_group=1)
+        for component in (pipeline.transformer, pipeline.text_encoder):
+            if hasattr(component, "enable_group_offload"):
+                component.enable_group_offload(**options)
+            else:
+                apply_group_offloading(component, **options)
     if settings["tiled_vae"]:
         pipeline.vae.enable_tiling()
     pipeline.set_progress_bar_config(disable=True)
     return pipeline
+
+
+def denoise_latents(pipe, kwargs):
+    if "image" not in kwargs:
+        return pipe(**kwargs, output_type="latent").images
+    # Edit pipelines differ on which device they expect their encoded image
+    # tokens to be on. Use their existing encoder math, then return the tokens
+    # to the device the caller used. The full conditioning VAE stays on CPU.
+    encode = pipe._encode_vae_image
+
+    def encode_on_cpu(image, generator):
+        return encode(image.to(device="cpu", dtype=pipe.vae.dtype), generator).to(image.device)
+
+    pipe._encode_vae_image = encode_on_cpu
+    try:
+        return pipe(**kwargs, output_type="latent").images
+    finally:
+        del pipe._encode_vae_image
+
+
+def decoder_latents(pipe, latents, pipeline, height, width):
+    import torch
+
+    if pipeline == "Flux2KleinPipeline":
+        return latents  # Klein already unpacks and denormalizes latent outputs.
+    vae = pipe.vae
+    if pipeline in QWEN_PIPELINES:
+        latents = pipe._unpack_latents(latents, height, width, pipe.vae_scale_factor).to(vae.dtype)
+        shape = (1, vae.config.z_dim, 1, 1, 1)
+        mean = torch.tensor(vae.config.latents_mean).reshape(shape).to(latents)
+        inverse_std = 1.0 / torch.tensor(vae.config.latents_std).reshape(shape).to(latents)
+        return latents / inverse_std + mean
+    if pipeline == "Flux2Pipeline":
+        # FLUX.2 dev returns the row-major packed grid. Its target IDs are
+        # generated in height/width order, with no reference tokens in it.
+        patch = 2 * pipe.vae_scale_factor
+        latents = latents.transpose(1, 2).reshape(latents.shape[0], latents.shape[-1], height // patch, width // patch)
+        mean = vae.bn.running_mean.view(1, -1, 1, 1).to(latents)
+        std = torch.sqrt(vae.bn.running_var.view(1, -1, 1, 1) + vae.config.batch_norm_eps).to(latents)
+        return pipe._unpatchify_latents(latents * std + mean)
+    if pipeline == "ZImagePipeline":
+        return (latents.to(vae.dtype) / vae.config.scaling_factor) + vae.config.shift_factor
+    raise ValueError(f"No staged VAE decoder is defined for {pipeline}.")
+
+
+def decode_workspace(settings, vae):
+    height, width = settings["height"], settings["width"]
+    if settings["tiled_vae"]:
+        tile = getattr(vae, "tile_sample_min_size", None)
+        height = min(height, getattr(vae, "tile_sample_min_height", None) or tile or height)
+        width = min(width, getattr(vae, "tile_sample_min_width", None) or tile or width)
+    element_scale = 2 if settings["precision"] == "fp32" else 1
+    return int((2 + 3 * height * width / 1024**2 * element_scale) * GIB)
 
 
 def generate(folder, host):
@@ -163,8 +234,8 @@ def generate(folder, host):
     settings["randomize"] = requested["randomize"]
     counter = amd_counter()
     reserve, manual_cap = gpu_limits()
+    guarded_reserve = reserve + IMAGE_GPU_HEADROOM
     total = int(counter.with_name("mem_info_vram_total").read_text())
-    free = total - int(counter.read_text())
     if not torch.version.hip or not torch.cuda.is_available() or torch.cuda.device_count() != 1:
         raise ResourceLimit("Image inference needs one visible AMD adapter and a native ROCm PyTorch runtime.")
     if settings["precision"] == "bf16" and not torch.cuda.is_bf16_supported():
@@ -173,7 +244,9 @@ def generate(folder, host):
     device = torch.device("cuda:0")
     if abs(torch.cuda.get_device_properties(device).total_memory - total) > 512 * MIB:
         raise ResourceLimit("Selected ROCm adapter does not match the AMD PCI VRAM counter.")
-    budget = min(gpu_allocator_budget(free, reserve, manual_cap), torch.cuda.get_device_properties(device).total_memory)
+    device_total = torch.cuda.get_device_properties(device).total_memory
+    free = total - int(counter.read_text())
+    budget = min(gpu_allocator_budget(free, guarded_reserve, manual_cap), device_total)
     # Leave space for attention, VAE and externally allocated HIP buffers. These are
     # admission estimates; the allocator and shared watchdog remain the hard limits.
     dtype = {"bf16": torch.bfloat16, "fp32": torch.float32}[settings["precision"]]
@@ -185,7 +258,8 @@ def generate(folder, host):
         activation += GIB
     minimum = max(components.values()) + activation if settings["offload"] == "model" else 2 * GIB + activation
     if budget < minimum:
-        raise ResourceLimit(vram_admission_error(counter, total, free, minimum + 1536 * MIB, reserve)
+        raise ResourceLimit(vram_admission_error(counter, total, free, minimum + GPU_DRIVER_MARGIN_BYTES, guarded_reserve)
+                            + f" The reserve includes {IMAGE_GPU_HEADROOM // MIB} MiB of extra image headroom."
                             + f" Allocator budget: {budget // MIB:,} MiB. Try block offload or explicitly change resolution.")
     if settings["offload"] == "disk":
         needed_ram = components["text_encoder"] + 6 * GIB
@@ -196,7 +270,7 @@ def generate(folder, host):
         raise ResourceLimit(f"{profile.name} estimates {needed_ram / GIB:.1f} GiB worker RAM with "
                             f"{settings['offload']} offload; {available / GIB:.1f} GiB is admitted after the desktop reserve. "
                             "No model, precision, steps or size were changed.")
-    torch.cuda.set_per_process_memory_fraction(budget / torch.cuda.get_device_properties(device).total_memory, device)
+    torch.cuda.set_per_process_memory_fraction(budget / device_total, device)
     if not torch.backends.cuda.flash_sdp_enabled() and not torch.backends.cuda.mem_efficient_sdp_enabled():
         raise ResourceLimit("The ROCm runtime must provide PyTorch SDPA attention.")
     if profile.pipeline == "ZImagePipeline":
@@ -229,34 +303,50 @@ def generate(folder, host):
         if source is not None:
             kwargs["image"] = source
         kwargs.update({name: settings[name] for name in profile.advanced})
-        decode_started = False
+        latents = denoise_latents(pipe, kwargs).to("cpu")
+        pipe.remove_all_hooks()
+        vae, processor = pipe.vae.to("cpu"), pipe.image_processor
+        latents = decoder_latents(pipe, latents, profile.pipeline, settings["height"], settings["width"])
+        del pipe
+        gc.collect()
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
 
-        def before_decode(_module, _args):
-            nonlocal decode_started
-            if not decode_started:
-                decode_started = True
-                torch.cuda.empty_cache()
-                progress(.92, "Decoding pixels with the VAE" + (" · tiled" if settings["tiled_vae"] else ""))
-
-        if settings["vae_device"] == "cpu":
-            latents = pipe(**kwargs, output_type="latent").images.to("cpu")
-            vae, processor = pipe.vae, pipe.image_processor
-            pipe.remove_all_hooks()
-            del pipe
-            gc.collect()
+        workspace = decode_workspace(settings, vae)
+        decoder = settings["vae_device"]
+        if decoder == "gpu":
+            live_free = total - int(counter.read_text())
+            decode_budget = min(budget, gpu_allocator_budget(live_free, guarded_reserve, manual_cap))
+            if decode_budget < workspace + components["vae"]:
+                decoder = "cpu"
+            else:
+                torch.cuda.set_per_process_memory_fraction(decode_budget / device_total, device)
+        stats["decode_device"] = decoder
+        stats["adapter_vram_before_decode_bytes"] = int(counter.read_text())
+        stats["torch_allocated_before_decode_bytes"] = torch.cuda.memory_allocated()
+        if decoder == "cpu":
+            sample = host_sample()
+            available = min(sample.available - host.reserve, host.maximum - host.resident())
+            if available < workspace:
+                raise ResourceLimit(
+                    f"Native CPU VAE decoding estimates {workspace / GIB:.1f} GiB of extra RAM; "
+                    f"{max(0, available) / GIB:.1f} GiB is available. Enable tiled VAE decoding or free RAM."
+                )
+        detail = " · tiled" if settings["tiled_vae"] else ""
+        if decoder != settings["vae_device"]:
+            detail += " · GPU headroom too low for decode"
+        progress(.92, f"Decoding the native image on {decoder.upper()}{detail}")
+        if decoder == "gpu":
+            vae.to(device)
+            latents = latents.to(device)
+        pixels = vae.decode(latents, return_dict=False)[0]
+        if profile.pipeline in QWEN_PIPELINES:
+            pixels = pixels[:, :, 0]
+        image, = processor.postprocess(pixels, output_type="pil")
+        if decoder == "gpu":
             torch.cuda.synchronize()
+            del pixels, latents, vae
             torch.cuda.empty_cache()
-            progress(.92, "Decoding the native image on CPU" + (" · tiled" if settings["tiled_vae"] else ""))
-            vae.to("cpu")
-            latents = (latents.to(vae.dtype) / vae.config.scaling_factor) + vae.config.shift_factor
-            image, = processor.postprocess(vae.decode(latents, return_dict=False)[0], output_type="pil")
-        else:
-            decode_hook = pipe.vae.decoder.register_forward_pre_hook(before_decode)
-            try:
-                image, = pipe(**kwargs).images
-                torch.cuda.synchronize()
-            finally:
-                decode_hook.remove()
         if image.size != (settings["width"], settings["height"]):
             raise RuntimeError(f"Pipeline returned {image.size[0]}×{image.size[1]} instead of the requested size.")
         stats["peak_torch_allocated_bytes"] = torch.cuda.max_memory_allocated()
@@ -265,6 +355,7 @@ def generate(folder, host):
     report = {
         "source": "generated", "model": model.key, "profile": model.profile_key, "official_model": profile.repository,
         "revision": model.revision, "prompt": prompt, "settings": settings, "native_resolution": list(image.size),
+        "vae_decode_device": decoder,
         "input_sha256": hashlib.sha256(source_file.read_bytes()).hexdigest() if source is not None else None,
         "runtime": {"torch": torch.__version__, "hip": torch.version.hip, "device": torch.cuda.get_device_name(),
                     "pci": counter.parent.name},

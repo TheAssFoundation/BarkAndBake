@@ -42,7 +42,7 @@ class ImageProfile:
 
     @property
     def vae_devices(self):
-        return ("cpu", "gpu") if self.pipeline == "ZImagePipeline" else ("gpu",)
+        return ("cpu", "gpu") if self.pipeline == "ZImagePipeline" else ("cpu",)
 
     def defaults(self):
         return {
@@ -207,6 +207,9 @@ def validate_settings(profile: ImageProfile, values: dict, *, has_image: bool) -
         raise ValueError(f"{profile.name} requires an input image to edit.")
     if profile.use == "generate" and has_image:
         raise ValueError(f"{profile.name} does not accept an input image.")
+    if settings["vae_device"] == "gpu" and profile.vae_devices == ("cpu",):
+        # Older clients only had GPU decoding on these profiles.
+        settings["vae_device"] = "cpu"
     if settings["vae_device"] not in profile.vae_devices:
         raise ValueError("This adapter does not support the selected VAE decoding device.")
     for key, low, high in (("guidance", 0, 16), ("cfg_truncation", 0, 1)):

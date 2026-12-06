@@ -45,6 +45,7 @@ class GuardedJobs:
     def __init__(self, storage, queue_root):
         self.storage = storage
         self.queue_root = queue_root
+        self.recovery_root = queue_root.parent / "recovery"
         self.queue_root.mkdir(mode=0o700, exist_ok=True)
         self._abandoned: tuple[Path, ...] = ()
         self._recovery_lock = Lock()
@@ -63,6 +64,14 @@ class GuardedJobs:
             if path.is_dir() and path.resolve() == path:
                 shutil.rmtree(path)
 
+    def _finish_folder(self, folder, *, succeeded=False):
+        if not succeeded and (folder / ".retain-on-failure").is_file():
+            self.recovery_root.mkdir(mode=0o700, exist_ok=True)
+            folder.rename(self.recovery_root / folder.name)
+        else:
+            self._discard(folder)
+            shutil.rmtree(folder)
+
     def recover(self, *, startup=True):
         with self._recovery_lock:
             if startup:
@@ -74,8 +83,7 @@ class GuardedJobs:
                 with reservation("Bark & Bake frontend recovery"):
                     for path in self._abandoned:
                         if path.is_dir():
-                            self._discard(path)
-                            shutil.rmtree(path)
+                            self._finish_folder(path)
                     self._abandoned = ()
             except (OSError, ValueError, ResourceLimit) as error:
                 return f"Previous request recovery pending: {error}"
@@ -102,17 +110,22 @@ class GuardedJobs:
         try:
             trace = read_record(folder / "memory.json", 256 * 1024)
             if isinstance(trace, dict) and trace.get("kind") == "image worker peaks":
-                if trace.get("desktop_reserve_breached"):
+                breached = trace.get("desktop_reserve_breached")
+                if breached or trace.get("gpu_guard_tripped"):
                     stage = "image inference"
                     if (progress_path := folder / "progress.json").is_file():
                         stage = read_record(progress_path, 8192).get("description", stage)
                     peak = int(trace["peak_adapter_vram_bytes"]) // MIB
                     reserve = int(trace.get("desktop_reserve_bytes", 0)) // MIB
                     total = int(trace.get("adapter_total_bytes", 0)) // MIB
-                    limit = (f" of {total:,} MiB, crossing the {reserve:,} MiB desktop reserve."
-                             if total and reserve else ", crossing the configured desktop reserve.")
+                    adapter = f" of {total:,} MiB" if total else ""
+                    if breached:
+                        limit = f", crossing the {reserve:,} MiB desktop reserve." if reserve else ", crossing the desktop reserve."
+                    else:
+                        guard = int(trace["gpu_guard_bytes"]) // MIB
+                        limit = f"; at least {guard:,} MiB free is required to protect the desktop during image inference."
                     return (f"GPU memory limit reached (last reported stage: {stage}). "
-                            f"Adapter usage peaked at {peak:,} MiB{limit} "
+                            f"Adapter usage peaked at {peak:,} MiB{adapter}{limit} "
                             "The image was not published; the previous reference is intact.")
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             pass
@@ -157,13 +170,16 @@ class GuardedJobs:
         state = read_record(lifecycle, 1024)
         return state.get("version") == 1 and state.get("settled") is True
 
-    def run(self, cancelled, progress, prepare, finish):
+    def run(self, cancelled, progress, prepare, finish, *, retain_on_failure=False):
         if warning := self.recover(startup=False):
             raise BackendError(warning)
         folder = self.queue_root / uuid4().hex
         folder.mkdir(mode=0o700)
         settled = True
+        succeeded = False
         try:
+            if retain_on_failure:
+                (folder / ".retain-on-failure").touch()
             command, env = prepare(folder)
             if cancelled.is_set():
                 raise Cancelled("Cancelled before launching a worker.")
@@ -200,16 +216,24 @@ class GuardedJobs:
                 raise BackendError(detail)
             if not isinstance(response.get("result"), list):
                 raise BackendError("The backend did not return a valid result.")
-            return finish(folder, response["result"])
-        except BackendError:
+            result = finish(folder, response["result"])
+            succeeded = True
+            return result
+        except BackendError as error:
+            if retain_on_failure:
+                location = self.recovery_root / folder.name if settled else folder
+                raise type(error)(f"{error}\n\nRecovery files: {location}", settled=error.settled) from error
             raise
         except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
-            raise BackendError(f"Backend request failed: {error}", settled=settled) from error
+            detail = f"Backend request failed: {error}"
+            if retain_on_failure:
+                location = self.recovery_root / folder.name if settled else folder
+                detail += f"\n\nRecovery files: {location}"
+            raise BackendError(detail, settled=settled) from error
         finally:
             if settled:
                 try:
-                    self._discard(folder)
-                    shutil.rmtree(folder)
+                    self._finish_folder(folder, succeeded=succeeded)
                 except (OSError, ValueError) as error:
                     with self._recovery_lock:
                         self._abandoned += (folder,)

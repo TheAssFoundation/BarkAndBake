@@ -1,5 +1,11 @@
 # Public source status
 
+**December 4 mesh recovery build:** Deployed durable mesh and material job recovery on port 7872. Failed, cancelled and interrupted jobs retain the request, reference, logs and available artifacts. Settled jobs move their ledger from `~/.local/state/bark-and-bake-model-lab/jobs/` to `recovery/` beside it; `outputs.json` points to Hunyuan's checkpointed asset folder. A forced Blender failure retained a lossless candidate GLB, OBJ and maps, and an export-only retry passed real Blender. Startup recovery and all 46 CPU tests passed. The next full ROCm generation will exercise the deployed path with live inference.
+
+**December 4 Blender recovery:** Replaced the CachyOS `blender` package with AUR `blender-bin 5.3.0-1` after a MaterialX 1.39.6/1.39.5 ABI mismatch broke Blender startup. Model Lab is running on port 7872 and resolves `/usr/bin/blender`. The installed build passed headless `bpy` and production reimport checks on a saved 160,000-triangle 4K PBR GLB. The worker's exporter also wrote, reimported, and promoted a small lossless GLB with an embedded normal map.
+
+**Next for the failed bake:** The 33m 54s job's temporary output and worker request were cleaned up after the Blender failure. No mesh was recovered and no new inference job was started. Replay when the original reference and settings are available.
+
 **Publication build:** The image-generation, review, and mesh handoff source is ready for `main`. Updated the README with the prompt-to-GLB steps and linked the independent runtime setup and validation notes. All 44 CPU tests passed in the publication checkout.
 
 **Z-Image high-resolution fix:** Deployed bounded attention and default CPU VAE decoding on port 7872. The original 2048×1152, 48-step, CFG 4 request last reported step 27/48 and crossed the 2,048 MiB desktop reserve at 16,113 MiB. The adapter later returned to baseline. The UI now relates GPU-limit errors to the last reported stage and keeps the shared reclamation gate. A Gradio HTTP fixture verified the same-page path from unsettled failure to retry and review with identical settings.
@@ -131,8 +137,40 @@
   reference, seed and 20-step pair retained 47% more triangles; saved worker
   times were 15:00 and 16:12. Prepared the source and MIT patch for publication.
 
+- Fixed Model Lab's tab-close cancellation to use Gradio's unload event
+  instead of waiting for session expiry. A real heartbeat disconnect in a
+  CPU-only probe removed the systemd worker scope and its descendant and
+  released the shared lease.
+- Kept the live VRAM admission limits and credited measured private DRM
+  growth only after the previous scope disappeared. Covered the reported
+  1,181 MiB delta, unexplained memory, and legacy records in the 48-test CPU
+  suite. Restarted the local Model Lab while idle; the recovery queue cleared.
+- Split image inference into ROCm denoising and isolated final VAE decoding
+  after the denoiser is released. Qwen and FLUX now keep their VAEs on CPU;
+  Z-Image's optional GPU decode has a separate admission check. Image
+  inference keeps an extra 512 MiB of graphics headroom; mesh limits did not
+  change. The 50-test CPU suite passed, and the installed Qwen, FLUX.2 Klein,
+  and Z-Image VAEs each decoded native BF16 latents on CPU.
+- Restarted Model Lab after the active TRELLIS.2 output finished publishing.
+  Guarded 256×256 Qwen and FLUX.2 Klein BF16 runs preserved seed and native
+  output size and routed old GPU-decode requests to CPU. Both scopes were
+  reclaimed without AMDGPU graphics timeouts or resets; 76–80 MiB of
+  PyTorch allocations remained at the decode boundary.
+- Fixed a separate Klein prompt-encoding memory spike by offloading the
+  encoder backbone in blocks and removing the unused vocabulary projection.
+  A CPU comparison matched the hidden states with and without that projection.
+- Separated generated native GLB validation from the upload limit. Dense
+  native meshes use bounded buffer validation and are saved for download
+  without automatic remeshing or browser preview. Recovered the 17-million
+  triangle, 293 MiB TRELLIS.2 GLB without rerunning inference and verified
+  the saved file against the original SHA-256. The live Model Lab lists the
+  recovered asset and serves its download control. All 51 CPU tests passed.
+
 ## Next
 
+- Qualify the staged decode path again at production output sizes. The
+  original image failure coincided with two AMDGPU graphics-queue resets;
+  both preceded System Monitor opening.
 - Repeat the matched TRELLIS.2 comparison on other references to measure
   timing and resource variability. Qualify higher capture resolution and true
   multi-view conditioning separately.

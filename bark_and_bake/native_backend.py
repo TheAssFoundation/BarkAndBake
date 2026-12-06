@@ -56,6 +56,32 @@ def is_gguf(path: Path) -> bool:
         return False
 
 
+def publish_native_asset(storage, folder, report, *, textured):
+    staging = storage.root / f".native-{folder.name}"
+    destination = storage.root / folder.name
+    write_json(folder / "outputs.json", [str(staging)])
+    staging.mkdir(mode=0o700)
+    geometry = report.get("geometry_finish", {})
+    closed = geometry.get("status") == "closed"
+    if textured:
+        shutil.copyfile(folder / "asset.glb", staging / "textured_mesh.glb")
+    if closed or not textured:
+        source = "closed.glb" if closed else "asset.glb"
+        shutil.copyfile(folder / source, staging / "white_mesh.glb")
+    if closed and not textured:
+        report = {**report, "native_mesh_topology": report["mesh_topology"],
+                  "native_number_of_faces": report["number_of_faces"]}
+        for key in ("mesh_topology", "number_of_faces", "number_of_vertices", "glb_size_bytes", "previewable"):
+            if key in geometry:
+                report[key] = geometry[key]
+    shutil.copyfile(folder / "reference.png", staging / "reference.png")
+    write_json(staging / "generation_report.json", report)
+    staging.rename(destination)
+    raw = storage.owned_file(destination / "white_mesh.glb") if closed or not textured else None
+    original = storage.owned_file(destination / "textured_mesh.glb") if textured else None
+    return Result(raw=raw, preview=original or raw, original=original, report=report, seed=report["seed"])
+
+
 class NativeWorker:
     name = "trellis.cpp · ROCm"
     capabilities = Capabilities(frozenset({Operation.SHAPE, Operation.TEXTURED}))
@@ -158,28 +184,6 @@ class NativeWorker:
                 "params": params,
                 **result[0],
             }
-            root = self.jobs.storage.root
-            staging = root / f".native-{folder.name}"
-            destination = root / folder.name
-            write_json(folder / "outputs.json", [str(staging)])
-            staging.mkdir(mode=0o700)
-            geometry = report.get("geometry_finish", {})
-            closed = geometry.get("status") == "closed"
-            if textured:
-                shutil.copyfile(folder / "asset.glb", staging / "textured_mesh.glb")
-            if closed or not textured:
-                source = "closed.glb" if closed else "asset.glb"
-                shutil.copyfile(folder / source, staging / "white_mesh.glb")
-            if closed and not textured:
-                report["native_mesh_topology"] = report["mesh_topology"]
-                report["native_number_of_faces"] = report["number_of_faces"]
-                report["mesh_topology"] = geometry["mesh_topology"]
-                report["number_of_faces"] = geometry["number_of_faces"]
-            shutil.copyfile(folder / "reference.png", staging / "reference.png")
-            write_json(staging / "generation_report.json", report)
-            staging.rename(destination)
-            raw = self.jobs.storage.owned_file(destination / "white_mesh.glb") if closed or not textured else None
-            original = self.jobs.storage.owned_file(destination / "textured_mesh.glb") if textured else None
-            return Result(raw=raw, preview=original or raw, original=original, report=report, seed=seed)
+            return publish_native_asset(self.jobs.storage, folder, report, textured=textured)
 
-        return self.jobs.run(cancelled, progress, prepare, finish)
+        return self.jobs.run(cancelled, progress, prepare, finish, retain_on_failure=True)

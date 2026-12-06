@@ -66,7 +66,7 @@ class ReferenceScreen:
                                              value=models[default].profile.vae_devices[0] if default else "gpu",
                                              visible=bool(default and len(models[default].profile.vae_devices) > 1),
                                              label="VAE decoding device",
-                                             info="CPU decoding saves VRAM. Diffusion still runs on ROCm; tiling is a separate option.")
+                                             info="ROCm decode requires a fresh VRAM check after diffusion, otherwise decoding uses CPU.")
                     normalize = gr.Checkbox(False, label="Normalize CFG")
                     truncation = gr.Slider(0, 1, 1, step=.01, label="CFG truncation")
                 self.generate = gr.Button("Generate Reference", variant="primary")
@@ -161,6 +161,8 @@ class ReferenceScreen:
             details += " Experimental streamed diffusion offload; the text encoder still needs system RAM."
         if len(profile.vae_devices) > 1:
             details += " CPU decoding is the default to reserve more VRAM for diffusion."
+        else:
+            details += " CPU VAE decoding starts after the ROCm diffusion models have been released."
         if profile.use == "both":
             details += " Leave the input image empty for text to image."
         return (key, {"selected": key, "models": settings}, details,

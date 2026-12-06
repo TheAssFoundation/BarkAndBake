@@ -316,4 +316,5 @@ class HunyuanWorker:
                 self.storage.name_geometry(result, request.name)
             return result
 
-        return self.jobs.run(cancelled, progress, prepare, finish)
+        return self.jobs.run(cancelled, progress, prepare, finish,
+                             retain_on_failure=operation in (Operation.SHAPE, Operation.TEXTURED, Operation.MATERIALS))

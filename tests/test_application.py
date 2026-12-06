@@ -20,9 +20,12 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from fastapi.testclient import TestClient
+from gradio import Request as GradioRequest
+from gradio.routes import App as GradioApp
 from gradio.state_holder import SessionState
 import numpy as np
 from PIL import Image
+from starlette.requests import Request as HTTPRequest
 
 from bark_and_bake.application import Application
 from bark_and_bake.backends import BackendRouter, DisconnectedBackend, HunyuanConfig, HunyuanWorker
@@ -36,13 +39,14 @@ from bark_and_bake.reference import bark_animation, key_image
 from bark_and_bake.native_backend import NativeWorker, PROFILES
 from bark_and_bake.native_progress import NativeProgress
 from bark_and_bake.native_runner import (
-    closed_geometry, execute as run_native, mesh_report, surface_detail_report, topology_report, vram_users,
+    checked_geometry, closed_geometry, execute as run_native, mesh_report, surface_detail_report, topology_report,
+    vram_users,
 )
 from bark_and_bake.notifications import notify_generation
 from bark_and_bake.storage import AssetStorage
 from bark_and_bake.ui import MainWindow
 from hy3dpaint.host_memory import GIB, MIB, HostSample, ResourceLimit, launch_limits
-from hy3dpaint.residency import reclamation_issue
+from hy3dpaint.residency import read_desktop_vram, read_marker, reclamation_issue, start_reclamation, verify_reclamation
 
 
 class ControllableBackend:
@@ -227,6 +231,27 @@ class ApplicationTests(unittest.TestCase):
         with self.assertRaisesRegex(BackendError, "support"):
             controller.run(self.page, self.request, lambda *_: None)
 
+    def test_gradio_unload_cancels_only_the_disconnected_pages_job(self):
+        ui = MainWindow(self.controller, "test").build()
+        app = GradioApp.create_app(ui)
+        closing = app.state_holder["closing-page"]
+        other = app.state_holder["other-page"]
+        state_id = next(row["id"] for row in ui.get_config_file()["components"] if row["type"] == "state")
+        page, other_page = closing[state_id], other[state_id]
+        unload = next(fn for fn in ui.fns.values() if (None, "unload") in fn.targets)
+        browser = GradioRequest(HTTPRequest({"type": "http", "app": app}), session_hash="closing-page")
+        self.fake.hold = True
+        with ThreadPoolExecutor() as pool:
+            task = pool.submit(self.call, page)
+            self.assertTrue(self.fake.entered.wait(1))
+            asyncio.run(ui.process_api(unload, [], state=closing, request=browser, session_hash="closing-page"))
+            with self.assertRaises(Cancelled):
+                task.result(timeout=1)
+        self.assertTrue(page.closed)
+        self.assertFalse(other_page.closed)
+        self.fake.hold = False
+        self.assertIs(self.call(other_page), self.fake.output)
+
     def test_saved_asset_with_ray_evidence_postprocesses_in_gradio(self):
         folder = self.storage.root / "saved"
         folder.mkdir()
@@ -254,6 +279,27 @@ class ApplicationTests(unittest.TestCase):
                 self.assertEqual(result[1]["orig_name"], "white_mesh.glb")
                 self.assertEqual([file["orig_name"] for file in result[5]],
                                  ["ray_refinement.json", "white_mesh_original.glb"])
+
+    def test_dense_shape_is_downloadable_without_loading_the_webgl_preview(self):
+        folder = self.storage.root / "dense"
+        folder.mkdir()
+        raw = folder / "white_mesh.glb"
+        raw.write_bytes(b"native GLB")
+        (folder / "generation_report.json").write_text(json.dumps({
+            "number_of_faces": 17_039_110, "previewable": False,
+            "geometry_finish": {"status": "skipped", "reason": "Too dense for automatic closure"},
+        }))
+        window = MainWindow(self.controller, "test")
+        result = self.storage.open("dense")
+        with patch.dict(os.environ, {"GRADIO_TEMP_DIR": str(self.root / "gradio")}):
+            ui = window.build()
+            ui.allowed_paths = [str(self.storage.root)]
+            event = next(event for event in ui.fns.values() if event.api_name == "open_saved")
+            values = asyncio.run(ui.postprocess_data(event, window._result(result), SessionState(ui)))
+        self.assertEqual(result.raw, raw)
+        self.assertIsNone(values[0])
+        self.assertIsNone(values[1])
+        self.assertEqual(values[6]["orig_name"], raw.name)
 
     def test_generation_notification_is_non_transient_and_best_effort(self):
         with (patch.dict(os.environ, {"BARK_DESKTOP_ENTRY": "bark-and-bake-preview", "HUNYUAN_NOTIFY": "1"}),
@@ -338,6 +384,49 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(list(jobs.queue_root.iterdir()), [])
         self.assertEqual(read_record(self.root / "last-worker-memory.json", 8192),
                          {"error": detail, "settled": True, "boundaries": boundaries})
+
+    def test_failed_bake_preserves_workspace_and_stays_out_of_saved_assets(self):
+        jobs = GuardedJobs(self.storage, self.root / "jobs")
+        asset = self.storage.root / "test-bake"
+        asset.mkdir()
+        (asset / ".generation-incomplete").touch()
+        (asset / "white_mesh.glb").write_bytes(b"geometry")
+        candidate = asset / "textured_mesh.unvalidated-test.glb"
+        candidate.write_bytes(b"painted")
+
+        def prepare(folder):
+            (folder / "request.json").write_text('{"kind":"textured"}')
+            (folder / "outputs.json").write_text(json.dumps([str(asset)]))
+            (folder / "response.json").write_text('{"error":"Blender reimport failed"}')
+            return [sys.executable, "-c", "raise SystemExit(1)"], None
+
+        with self.assertRaisesRegex(BackendError, "Blender reimport failed") as error:
+            jobs.run(Event(), lambda *_: None, prepare, lambda *_: self.fail("Published invalid GLB"),
+                     retain_on_failure=True)
+        workspace, = jobs.recovery_root.iterdir()
+        self.assertIn(str(workspace), str(error.exception))
+        self.assertEqual(read_record(workspace / "request.json", 8192), {"kind": "textured"})
+        self.assertEqual(read_record(workspace / "outputs.json", 8192), [str(asset)])
+        self.assertEqual(candidate.read_bytes(), b"painted")
+        self.assertEqual(self.storage.choices(), [])
+        self.assertEqual(list(jobs.queue_root.iterdir()), [])
+
+    def test_startup_archives_interrupted_mesh_jobs_without_deleting_outputs(self):
+        jobs = GuardedJobs(self.storage, self.root / "jobs")
+        interrupted = jobs.queue_root / "interrupted"
+        interrupted.mkdir()
+        (interrupted / ".retain-on-failure").touch()
+        asset = self.storage.root / "interrupted-bake"
+        asset.mkdir()
+        (interrupted / "outputs.json").write_text(json.dumps([str(asset)]))
+        (interrupted / "asset.glb").write_bytes(b"native model")
+
+        with patch("bark_and_bake.guarded_job.reservation", return_value=nullcontext()):
+            self.assertIsNone(jobs.recover())
+            self.assertIsNone(jobs.recover())
+        self.assertEqual((jobs.recovery_root / interrupted.name / "asset.glb").read_bytes(), b"native model")
+        self.assertTrue(asset.is_dir())
+        self.assertEqual(list(jobs.queue_root.iterdir()), [])
 
     def test_image_vram_failure_reports_the_limit_instead_of_loading_progress(self):
         jobs = GuardedJobs(self.storage, self.root / "jobs")
@@ -558,7 +647,8 @@ class ApplicationTests(unittest.TestCase):
         record.mkdir()
         request = replace(self.request, operation=Operation.TEXTURED, backend="native:trellis2", native_detail=True)
 
-        def complete(_cancel, _progress, prepare, finish):
+        def complete(_cancel, _progress, prepare, finish, *, retain_on_failure):
+            self.assertTrue(retain_on_failure)
             prepare(record)
             (record / "asset.glb").touch()
             return finish(record, [{}])
@@ -633,7 +723,8 @@ class ApplicationTests(unittest.TestCase):
                 folder = jobs.queue_root / f"job-{index}"
                 folder.mkdir()
 
-                def complete(_cancel, _progress, prepare, finish):
+                def complete(_cancel, _progress, prepare, finish, *, retain_on_failure):
+                    self.assertTrue(retain_on_failure)
                     prepare(folder)
                     (folder / "asset.glb").touch()
                     return finish(folder, [{}])
@@ -671,7 +762,8 @@ class ApplicationTests(unittest.TestCase):
                 folder = jobs.queue_root / f"trellis-{index}"
                 folder.mkdir()
 
-                def complete(_cancel, _progress, prepare, finish):
+                def complete(_cancel, _progress, prepare, finish, *, retain_on_failure):
+                    self.assertTrue(retain_on_failure)
                     prepare(folder)
                     (folder / "asset.glb").write_bytes(b"native")
                     (folder / "closed.glb").write_bytes(b"closed")
@@ -766,6 +858,37 @@ class ApplicationTests(unittest.TestCase):
             latest.clear()
             self.assertIn("counter is unavailable", reclamation_issue(marker))
 
+    def test_reclamation_credits_private_drm_growth_only_for_matching_removed_scope(self):
+        marker_path = self.root / "bark-inference-reclamation.json"
+        scope = self.root / "bark-inference-test.scope"
+        scope.mkdir()
+        (scope / "cgroup.events").write_text("populated 0\n")
+        (scope / "memory.stat").write_text("anon 0\nshmem 0\n")
+        current = {"gpu": 4 * GIB}
+        with (patch("hy3dpaint.residency.boot_id", return_value="current"),
+              patch("hy3dpaint.residency.CGROUP_ROOT", self.root),
+              patch("hy3dpaint.residency.counters", side_effect=lambda: current.copy()),
+              patch("hy3dpaint.residency.desktop_vram", return_value=900 * MIB) as desktop):
+            start_reclamation(marker_path, scope.name)
+            marker = read_marker(marker_path)
+            self.assertEqual(set(marker), {"boot", "scope", "vram"})
+            self.assertEqual(read_desktop_vram(marker_path, dict(marker, scope="another.scope")), {})
+            baseline = read_desktop_vram(marker_path, marker)
+            self.assertEqual(baseline, {"gpu": 900 * MIB})
+            current["gpu"] += 1181 * MIB
+            desktop.return_value += 400 * MIB
+            self.assertIn("768 MiB allowed", reclamation_issue(marker, baseline))
+            (scope / "cgroup.events").unlink()
+            (scope / "memory.stat").unlink()
+            scope.rmdir()
+            self.assertIn("1,181 MiB above", reclamation_issue(marker))
+            desktop.return_value = 1000 * MIB
+            self.assertIn("Unattributed GPU usage is 1,081 MiB", reclamation_issue(marker, baseline))
+            desktop.return_value = 1300 * MIB
+            verify_reclamation(marker_path, timeout=0)
+            self.assertFalse(marker_path.exists())
+            self.assertFalse((self.root / "bark-inference-desktop-vram.json").exists())
+
     def test_vram_diagnostics_group_app_clients_on_the_selected_gpu(self):
         pci = "0000:03:00.0"
         for pid, name, fdinfo in (
@@ -781,8 +904,10 @@ class ApplicationTests(unittest.TestCase):
                 (folder / str(fd)).write_text(
                     f"drm-driver:\tamdgpu\ndrm-pdev:\t{device}\ndrm-client-id:\t{client}\n"
                     f"drm-resident-vram:\t{kib} KiB\n"
+                    + ("drm-shared-vram:\t512 KiB\n" if name == "blender" else "")
                 )
         self.assertEqual(vram_users(pci, self.root), {"blender": 3 * 1024**2, "brave": 512 * 1024})
+        self.assertEqual(vram_users(pci, self.root, private=True), {"blender": 2 * 1024**2})
 
     def test_native_progress_tracks_cascade_and_pbr_steps_from_streamed_logs(self):
         events = []
@@ -864,6 +989,21 @@ class ApplicationTests(unittest.TestCase):
         self.assertFalse(report["mesh_topology"]["edge_watertight"])
         with self.assertRaisesRegex(ValueError, "atlas size"):
             mesh_report(output, 8)
+        with patch("bark_and_bake.native_runner.PREVIEW_GLB_LIMIT", 128):
+            report = mesh_report(output, 4)
+            self.assertFalse(report["previewable"])
+            self.assertEqual(report["mesh_topology"]["boundary_edges"], 3)
+        with (patch("bark_and_bake.native_runner.TOPOLOGY_ELEMENT_LIMIT", 1),
+              patch("bark_and_bake.native_runner.closed_geometry") as close):
+            report = mesh_report(output, 4)
+            self.assertEqual(report["number_of_faces"], 1)
+            self.assertEqual(report["mesh_topology"]["status"], "skipped")
+            self.assertIsNone(report["mesh_topology"]["edge_watertight"])
+            self.assertEqual(checked_geometry(self.root, report)["status"], "skipped")
+            close.assert_not_called()
+        with patch("bark_and_bake.native_runner.NATIVE_GLB_LIMIT", 128):
+            with self.assertRaisesRegex(ValueError, "generated GLBs are limited"):
+                mesh_report(output, 4)
 
     def test_native_topology_distinguishes_seams_holes_and_nonmanifold_edges(self):
         vertices = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], dtype=np.float32)

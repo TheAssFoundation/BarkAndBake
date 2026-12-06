@@ -61,7 +61,13 @@ class MainWindow:
     @staticmethod
     def _result(result):
         evidence = [str(path) for path in result.rays]
-        return result.preview, result.raw, result.report, result.original, result.package, evidence
+        report = result.report
+        finish = report.get("geometry_finish", {})
+        if finish.get("status") != "closed":
+            finish = report
+        preview = result.preview if report.get("previewable", True) else None
+        geometry = result.raw if finish.get("previewable", True) else None
+        return preview, geometry, report, result.original, result.package, evidence, result.raw
 
     def _run(self, session, request, progress):
         try:
@@ -105,6 +111,8 @@ class MainWindow:
                     status += " Closed geometry verified in the Geometry tab."
                 else:
                     status += f" Closed geometry unavailable: {finish['reason']}"
+            if not result.report.get("previewable", True):
+                status += " The native GLB is available as a download; it exceeds the interactive preview budget."
             if detail := result.report.get("surface_detail"):
                 if detail["status"] != "baked":
                     status += " Surface recovery wasn't confirmed; check Statistics."
@@ -236,6 +244,17 @@ class MainWindow:
         trellis_detail = None
         with gr.Blocks(title="Bark & Bake", analytics_enabled=False, delete_cache=(3600, 86400)) as ui:
             session = gr.State(value=lambda: Session(), delete_callback=self.controller.release)
+
+            def release_page(request: gr.Request):
+                # Gradio retains tab state for an hour after its heartbeat
+                # disconnects. Cancel the job now, using that tab's state only.
+                if request.request is None or not request.session_hash:
+                    return
+                state = request.request.app.state_holder.session_data.get(request.session_hash)
+                if state is not None and (page := state.get(session._id)) is not None:
+                    self.controller.release(page)
+
+            ui.unload(release_page)
             preferences = gr.BrowserState({}, storage_key="bark-bake-workspace-v1", secret=self.preferences_key)
             introduction = "# Bark & Bake\nReference to mesh · local 3D workspace"
             if self.library is None:
@@ -356,6 +375,7 @@ class MainWindow:
                         with gr.Tab("Geometry"):
                             geometry = gr.Model3D(label="Untextured geometry", height=490,
                                                   clear_color=(.09, .075, .12, 1), interactive=False)
+                            geometry_file = gr.DownloadButton(label="Download geometry GLB")
                             ray_files = gr.Files(label="Ray evidence · Experimental", interactive=False)
                         with gr.Tab("Statistics"):
                             report = gr.JSON(label="Generation and resource report")
@@ -481,7 +501,7 @@ class MainWindow:
             generation_inputs = [image, name, steps, guidance, seed, octree, chunks, randomize, background,
                                  paint_faces, paint_steps, automatic, contour, strength, iterations, rays, bark,
                                  prompt, front, back, left, right, local_model, session]
-            assets = [preview, geometry, report, original, package, ray_files]
+            assets = [preview, geometry, report, original, package, ray_files, geometry_file]
             for button, op in ((shape_btn, Operation.SHAPE), (paint_btn, Operation.TEXTURED)):
                 inputs = generation_inputs
                 if op == Operation.TEXTURED and trellis_steps is not None:

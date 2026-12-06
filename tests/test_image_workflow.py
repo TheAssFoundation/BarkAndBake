@@ -8,14 +8,17 @@ from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from PIL import Image
 
 from bark_and_bake.controller import Session, SessionController
 from bark_and_bake.image_backend import Reference
 from bark_and_bake.image_models import PROFILES, validate_settings
+from bark_and_bake.image_runner import IMAGE_GPU_HEADROOM, decode_workspace, sample_resources
 from bark_and_bake.models import BackendError, Cancelled, Capabilities, GenerationRequest, Operation, Result
 from bark_and_bake.storage import AssetStorage
+from hy3dpaint.host_memory import GIB, MIB
 
 
 def png(color):
@@ -111,12 +114,52 @@ class ImageWorkflowTests(unittest.TestCase):
         self.assertFalse(settings["tiled_vae"])
         self.assertEqual(validate_settings(model, {"prompt": "Ceramic prop", "vae_device": "gpu"},
                                            has_image=False)["vae_device"], "gpu")
+        for key, profile in PROFILES.items():
+            if profile.pipeline == "ZImagePipeline":
+                continue
+            with self.subTest(profile=key):
+                has_image = profile.use == "edit"
+                options = {"prompt": "Ceramic prop", "width": 512, "height": 768, "randomize": False, "seed": 17}
+                self.assertEqual(validate_settings(profile, options, has_image=has_image)["vae_device"], "cpu")
+                migrated = validate_settings(profile, {**options, "vae_device": "gpu"}, has_image=has_image)
+                self.assertEqual((migrated["vae_device"], migrated["width"], migrated["height"], migrated["seed"]),
+                                 ("cpu", 512, 768, 17))
         with self.assertRaisesRegex(ValueError, "decoding device"):
-            validate_settings(PROFILES["flux-klein-base-4b"], {"prompt": "Ceramic prop", "vae_device": "cpu"},
-                              has_image=False)
+            validate_settings(model, {"prompt": "Ceramic prop", "vae_device": "unknown"}, has_image=False)
         with self.assertRaisesRegex(ValueError, "requires an input"):
             validate_settings(PROFILES["qwen-image-edit-2511"], {"prompt": "Make it blue"}, has_image=False)
         with self.assertRaisesRegex(ValueError, "does not support"):
             validate_settings(model, {"prompt": "Ceramic prop", "offload": "disk"}, has_image=False)
         with self.assertRaisesRegex(ValueError, "increments of 16"):
             validate_settings(model, {"prompt": "Ceramic prop", "width": 1025}, has_image=False)
+
+    def test_image_guard_aborts_before_desktop_reserve_but_not_during_cpu_decode(self):
+        root = self.storage.root
+        total, reserve = 16 * GIB, 2 * GIB
+        counter, trace, abort = (root / name for name in ("mem_info_vram_used", "memory.json", "abort"))
+        counter.with_name("mem_info_vram_total").write_text(str(total))
+        (root / "memory.swap.current").write_text("0")
+        host = SimpleNamespace(control=root, scope=root, usage=lambda: 0, resident=lambda: 0)
+        sample = SimpleNamespace(total=64 * GIB, available=32 * GIB, swap_used=0)
+        with patch("bark_and_bake.image_runner.host_sample", return_value=sample):
+            counter.write_text(str(total - reserve - IMAGE_GPU_HEADROOM // 2))
+            with sample_resources(host, counter, reserve, trace) as stats:
+                self.assertTrue(stats["gpu_guard_tripped"])
+                self.assertNotIn("desktop_reserve_breached", stats)
+                self.assertTrue(abort.exists())
+            abort.unlink()
+            counter.write_text(str(total - reserve - GIB))
+            with sample_resources(host, counter, reserve, trace) as stats:
+                stats["decode_device"] = "cpu"
+                counter.write_text(str(total - reserve + 128 * MIB))
+            self.assertFalse(abort.exists())
+            self.assertNotIn("gpu_guard_tripped", stats)
+
+    def test_decode_workspace_honors_tiling_and_precision(self):
+        sizes = {"height": 1536, "width": 1024, "precision": "bf16", "tiled_vae": False}
+        vae = SimpleNamespace(tile_sample_min_height=256, tile_sample_min_width=512)
+        full = decode_workspace(sizes, vae)
+        tiled = decode_workspace({**sizes, "tiled_vae": True}, vae)
+        fp32 = decode_workspace({**sizes, "precision": "fp32"}, vae)
+        self.assertGreater(full, tiled)
+        self.assertGreater(fp32, full)
