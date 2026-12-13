@@ -18,7 +18,7 @@ The Linux community gets a better inference pipeline because one developer refus
   <img src="demo/assman/turntable.gif" width="448" alt="A twelve-second, 360-degree studio turntable of the finalized Assman character">
 </p>
 
-**Assman** is the official demonstration: generated with Hunyuan3D and finished with additional agent-assisted Blender refinement. The shag eyebrows, torn spandex, trim, and final material assignments include authored work. The final model is not a raw model output. The [original demo archive](https://github.com/LucipurrsDad/BarkAndBake/releases/tag/v0.001) contains the GLB, Blender source, comparison image, and Unreal import guide under `demo/assman/`, plus the interactive viewer under `demo/viewer/`.
+**Assman** is the official demonstration: generated with Hunyuan3D and finished with additional agent-assisted Blender refinement. The shag eyebrows, torn spandex, trim, and final material assignments include authored work. The final model is not a raw model output. The [original demo archive](https://github.com/TheAssFoundation/BarkAndBake/releases/tag/v0.001) contains the GLB, Blender source, comparison image, and Unreal import guide under `demo/assman/`, plus the interactive viewer under `demo/viewer/`.
 
 ## Model Lab: prompt to PNG to GLB
 

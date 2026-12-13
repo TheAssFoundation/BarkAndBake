@@ -1,6 +1,6 @@
 # Attribution, licenses, and distribution
 
-The Bark & Bake contributors license the independent `bark_and_bake/` application, its tests, comparison utility, procedural artwork generator, supervisor and research utilities under [GPL-3.0-only](../LICENSES/GPL-3.0-only.txt), as marked by their SPDX headers. The [Assman turntable](../demo/assman/turntable.gif) is the project’s showcase from the [historical v0.001 release](https://github.com/LucipurrsDad/BarkAndBake/releases/tag/v0.001). The GPL notice for the application code is not a license grant for the showcase artwork.
+The Bark & Bake contributors license the independent `bark_and_bake/` application, its tests, comparison utility, procedural artwork generator, supervisor and research utilities under [GPL-3.0-only](../LICENSES/GPL-3.0-only.txt), as marked by their SPDX headers. The [Assman turntable](../demo/assman/turntable.gif) is the project’s showcase from the [historical v0.001 release](https://github.com/TheAssFoundation/BarkAndBake/releases/tag/v0.001). The GPL notice for the application code is not a license grant for the showcase artwork.
 
 ## Frontend dependencies
 

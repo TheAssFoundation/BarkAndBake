@@ -12,7 +12,7 @@ jobs:
     steps:
       - name: Verify archive
         run: |
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/source.tar.gz" https://github.com/LucipurrsDad/BarkAndBake/releases/download/v0.001/Bark.Bake.tar.gz
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/source.tar.gz" https://github.com/TheAssFoundation/BarkAndBake/releases/download/v0.001/Bark.Bake.tar.gz
           echo "9cb8cb404fd845ebecf598c48a05e368fb9552bbd973ff62ffdb589b1b8ffc5b  $RUNNER_TEMP/source.tar.gz" | sha256sum -c -
       - name: Static source inventory
         run: |
