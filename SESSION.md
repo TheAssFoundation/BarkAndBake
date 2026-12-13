@@ -1,5 +1,11 @@
 # Public source status
 
+**Arch install repair:** Bundle the pinned Gradio frontend privately in the
+AUR package so installation is independent of Gradio's source package and its
+full optional-model test suite. Keep the web server's local Host and Origin
+checks in the application, with a CPU-only regression test. Separate ROCm
+workers keep their own Gradio and Torch environments.
+
 **December 4 mesh recovery build:** Deployed durable mesh and material job recovery on port 7872. Failed, cancelled and interrupted jobs retain the request, reference, logs and available artifacts. Settled jobs move their ledger from `~/.local/state/bark-and-bake-model-lab/jobs/` to `recovery/` beside it; `outputs.json` points to Hunyuan's checkpointed asset folder. A forced Blender failure retained a lossless candidate GLB, OBJ and maps, and an export-only retry passed real Blender. Startup recovery and all 46 CPU tests passed. The next full ROCm generation will exercise the deployed path with live inference.
 
 **December 4 Blender recovery:** Replaced the CachyOS `blender` package with AUR `blender-bin 5.3.0-1` after a MaterialX 1.39.6/1.39.5 ABI mismatch broke Blender startup. Model Lab is running on port 7872 and resolves `/usr/bin/blender`. The installed build passed headless `bpy` and production reimport checks on a saved 160,000-triangle 4K PBR GLB. The worker's exporter also wrote, reimported, and promoted a small lossless GLB with an embedded normal map.

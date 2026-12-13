@@ -41,6 +41,13 @@ def main() -> None:
 
     if os.environ.get("BARK_WORKER_SCOPE") != current_cgroup().name:
         parser.error("The guarded application scope is unavailable. Launch without --scoped.")
+
+    # A distro package can ship its Gradio frontend alongside this module.
+    # Keep it off PYTHONPATH so separately installed model workers retain their own runtimes.
+    gradio_runtime = Path(__file__).resolve().parent.parent / "gradio-runtime"
+    if gradio_runtime.is_dir():
+        sys.path.insert(0, str(gradio_runtime))
+
     from bark_and_bake.application import Application
     from bark_and_bake.backends import HunyuanConfig
     from bark_and_bake.model_library import ModelLibrary

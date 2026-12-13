@@ -94,6 +94,21 @@ class ApplicationTests(unittest.TestCase):
         self.assertTrue(self.controller.reset(other))
         self.assertIs(self.controller.result(self.page), self.fake.output)
 
+    def test_frontend_requires_local_host_and_origin(self):
+        application = Application(self.root / "web-saves", self.root / "web-state", None)
+        url = "http://127.0.0.1:7862"
+
+        def serve(app, *, host, port, access_log):
+            self.assertEqual((host, port), ("127.0.0.1", 7862))
+            with TestClient(app, base_url=url) as client:
+                self.assertEqual(client.get("/").status_code, 200)
+                self.assertEqual(client.get("/", headers={"Origin": url}).status_code, 200)
+                self.assertEqual(client.get("/", headers={"Origin": "https://example.invalid"}).status_code, 403)
+                self.assertEqual(client.get("/", headers={"Host": "example.invalid"}).status_code, 403)
+
+        with patch("bark_and_bake.application.uvicorn.run", side_effect=serve):
+            application.run("127.0.0.1", 7862)
+
     def test_reject_duplicate_and_cancel_only_owned_job(self):
         self.fake.hold = True
         with ThreadPoolExecutor() as pool:

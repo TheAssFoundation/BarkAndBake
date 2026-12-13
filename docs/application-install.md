@@ -2,6 +2,13 @@
 
 Use Linux with a systemd user manager and cgroups v2. Python 3.11 is the validated frontend interpreter. Gradio runs on CPU; Torch, ROCm, checkpoints and Blender inference requirements belong to the separately installed backend.
 
+On Arch and CachyOS the [AUR package](https://aur.archlinux.org/packages/bark-and-bake)
+ships its own pinned Gradio frontend, with Arch libraries as dependencies. Run
+`bark-and-bake` after installation; use the same flags shown below. Transformers
+and its optional `kernels` package are not needed to start the packaged frontend.
+
+To run from a source checkout:
+
 ```sh
 python3.11 -m venv .venv
 .venv/bin/python -m pip install -r requirements-app.txt
