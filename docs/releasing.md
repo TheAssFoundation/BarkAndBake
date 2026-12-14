@@ -30,7 +30,6 @@ The AUR `PKGBUILD` is kept on the AUR, not in this repository. Switch its
 source from the GitHub archive to the signed tag:
 
 ```sh
-
 source=("$pkgname::git+$url.git#tag=v$pkgver?signed")
 sha256sums=('SKIP')
 validpgpkeys=('<FULL_FINGERPRINT>')
