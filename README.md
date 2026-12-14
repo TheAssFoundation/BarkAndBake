@@ -112,6 +112,10 @@ Local landmark correction reduced known damaged-mesh held-out 3D RMSE by 54.6%, 
 - [Vision-assisted landmark correspondence](docs/landmark-vision.md) and [landmark, ray, and material experiments](docs/landmark-ray-correction.md)
 - [Landmark proposal code](scripts/landmark_vision.py), [analytical ray reconstruction](tools/ray_reconstruction.py), and the [standalone Linux supervisor](docs/supervisor.md)
 
+## Verifying releases
+
+From the first signed release on, release tags `vX.Y.Z` are signed with the TheAssFoundation release key, fingerprint `<FULL_FINGERPRINT>`. The public key is [`KEYS.asc`](KEYS.asc), also at `https://github.com/TheAssFoundation.gpg` and on `keys.openpgp.org`. Compare the fingerprint from two of those places, then `gpg --import KEYS.asc` and `git verify-tag vX.Y.Z`. The AUR package builds from the signed tag and makepkg refuses a tag that is not signed by that key. Maintainer steps: [docs/releasing.md](docs/releasing.md).
+
 ## Attribution and licensing
 
 - **Bark & Bake contributors:** The independently authored source is [GPL-3.0-only](LICENSES/GPL-3.0-only.txt), as marked by its SPDX headers. The Assman turntable is part of the historical showcase.
