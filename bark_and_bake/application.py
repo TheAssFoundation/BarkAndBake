@@ -13,11 +13,12 @@ import uvicorn
 
 from bark_and_bake.backends import BackendRouter, DisconnectedBackend, HunyuanConfig, HunyuanWorker
 from bark_and_bake.controller import SessionController
+from bark_and_bake.direct3d import DIRECT3D_BACKEND
 from bark_and_bake.guarded_job import GuardedJobs
 from bark_and_bake.image_backend import ImageWorker
 from bark_and_bake.image_models import ImageModelLibrary
 from bark_and_bake.model_library import ModelLibrary
-from bark_and_bake.native_backend import NativeWorker, PROFILES
+from bark_and_bake.native_backend import Direct3DWorker, NativeWorker, PROFILES
 from bark_and_bake.reference import UPLOAD_LIMIT, bark_animation
 from bark_and_bake.storage import AssetStorage
 from bark_and_bake.ui import MainWindow
@@ -27,7 +28,7 @@ class Application:
     def __init__(self, store: Path, state: Path, config: HunyuanConfig | None, *,
                  dark: bool = True, library: ModelLibrary | None = None, native_cli: Path | None = None,
                  trellis_detail_cli: Path | None = None, image_library: Path | None = None,
-                 image_python: Path | None = None):
+                 image_python: Path | None = None, direct3d_cli: Path | None = None):
         self.storage = AssetStorage(store)
         self.state = state
         self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -35,14 +36,27 @@ class Application:
         self.backend = self.hunyuan or DisconnectedBackend()
         self.native_choices = {}
         self.native_detail_available = False
+        alternatives = {}
         if native_cli:
             if not self.hunyuan or not library or config.multi_view or not config.texturing:
                 raise ValueError("Native backends require a model library and a single-view Hunyuan paint worker.")
             native = NativeWorker(native_cli, library.root / "native", self.hunyuan.jobs,
                                   detail_executable=trellis_detail_cli)
-            self.backend = BackendRouter(self.hunyuan, {key: native for key in PROFILES})
+            alternatives.update((key, native) for key in PROFILES)
             self.native_choices = PROFILES
             self.native_detail_available = native.detail_available
+        if direct3d_cli:
+            if not self.hunyuan or not library or config.multi_view:
+                raise ValueError("Direct3D-V3 requires a model library and a single-view Hunyuan worker.")
+            direct3d = Direct3DWorker(direct3d_cli, library.root / "native", self.hunyuan.jobs)
+            if direct3d.available:
+                alternatives[DIRECT3D_BACKEND] = direct3d
+                self.native_choices = {**self.native_choices, DIRECT3D_BACKEND: direct3d.profile}
+            else:  # An optional backend must not keep the rest of the app from starting.
+                print(f"Direct3D-V3 is disabled: {direct3d_cli} is missing or is not trellis.cpp v0.9.0 or newer.",
+                      flush=True)
+        if alternatives:
+            self.backend = BackendRouter(self.hunyuan, alternatives)
         models = image_library or (library.root / "image" if library else None)
         self.image_worker = None
         if models is not None:

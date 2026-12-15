@@ -1,0 +1,42 @@
+{
+  "native/dinov3_vithplus.gguf": {
+    "repo": "ilintar/direct3d-v3-gguf",
+    "revision": "0098c0afd52522f233791882be67ba3f76dbeade",
+    "path": "dinov3_vithplus.gguf",
+    "size": 1682365792,
+    "sha256": "9f20ac63e3f7f2b4cdbb4bfa4af3e431e8301a87da0bfbeeeab709fac1b79546",
+    "from_resolution": 512
+  },
+  "native/d3dv3_512.gguf": {
+    "repo": "ilintar/direct3d-v3-gguf",
+    "revision": "0098c0afd52522f233791882be67ba3f76dbeade",
+    "path": "d3dv3_512.gguf",
+    "size": 3043352992,
+    "sha256": "ac06dc41d858fdb7715148482d856b3d9fabcc4d8c9d484babaf7ea6b2d23454",
+    "from_resolution": 512
+  },
+  "native/d3dv3_1024.gguf": {
+    "repo": "ilintar/direct3d-v3-gguf",
+    "revision": "0098c0afd52522f233791882be67ba3f76dbeade",
+    "path": "d3dv3_1024.gguf",
+    "size": 3043352992,
+    "sha256": "483697a7a6be65b650b981c49d52bfaa0a40ffa997b37209acb6c020ae1afcdb",
+    "from_resolution": 1024
+  },
+  "native/d3dv3_1536.gguf": {
+    "repo": "ilintar/direct3d-v3-gguf",
+    "revision": "0098c0afd52522f233791882be67ba3f76dbeade",
+    "path": "d3dv3_1536.gguf",
+    "size": 3043352992,
+    "sha256": "e3302716a2aa96fb8ddd6097d418d06ddd1d4bc5dd2d19334d62c31aad347061",
+    "from_resolution": 1536
+  },
+  "native/shape_enc.gguf": {
+    "repo": "ilintar/trellis2-gguf",
+    "revision": "13808dd52c2b14c8aa4b132e6129cc4f6a2edb54",
+    "path": "shape_enc.gguf",
+    "size": 709034016,
+    "sha256": "12537fb8dfb976a557d7b07cd4be3d058af6b9bdf9f89a363d01a771e50bb528",
+    "from_resolution": 512
+  }
+}

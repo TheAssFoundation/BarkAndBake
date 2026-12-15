@@ -24,6 +24,8 @@ def main() -> None:
     parser.add_argument("--image-python", type=Path, help="Python with ROCm PyTorch and image dependencies; defaults to the worker Python.")
     parser.add_argument("--native-cli", type=Path, help="Separately installed ROCm build of trellis-cli.")
     parser.add_argument("--trellis-detail-cli", type=Path, help="Optional patched trellis-cli for Surface Detail only.")
+    parser.add_argument("--direct3d-cli", type=Path,
+                        help="Optional ROCm trellis-cli v0.9.1 or newer for the experimental Direct3D-V3 backend.")
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--enable-text-reference", action="store_true")
     parser.add_argument("--shape-only-backend", action="store_true")
@@ -72,6 +74,8 @@ def main() -> None:
         parser.error("--native-cli requires --model-library with a single-view Hunyuan paint worker.")
     if args.trellis_detail_cli and not args.native_cli:
         parser.error("--trellis-detail-cli requires --native-cli.")
+    if args.direct3d_cli and not library:
+        parser.error("--direct3d-cli requires --model-library with a single-view Hunyuan worker.")
     backend = None
     if args.backend_root:
         root = args.backend_root.expanduser().resolve()
@@ -101,9 +105,10 @@ def main() -> None:
             raise ValueError("The image worker Python executable is missing or not executable.")
         native_cli = args.native_cli.expanduser().resolve() if args.native_cli else None
         detail_cli = args.trellis_detail_cli.expanduser().resolve() if args.trellis_detail_cli else None
+        direct3d_cli = args.direct3d_cli.expanduser().resolve() if args.direct3d_cli else None
         Application(saves, state, backend, library=library, native_cli=native_cli,
-                     trellis_detail_cli=detail_cli, image_library=image_library, image_python=image_python
-                     ).run("127.0.0.1", args.port)
+                     trellis_detail_cli=detail_cli, image_library=image_library, image_python=image_python,
+                     direct3d_cli=direct3d_cli).run("127.0.0.1", args.port)
     except (OSError, RuntimeError, ValueError) as error:
         parser.exit(1, f"Bark & Bake: {error}\n")
 

@@ -1,0 +1,18 @@
+diff --git a/src/direct3d_geom.cpp b/src/direct3d_geom.cpp
+index f017ebf..858a9df 100644
+--- a/src/direct3d_geom.cpp
++++ b/src/direct3d_geom.cpp
+@@ -161,7 +161,12 @@ std::vector<std::array<int, 3>> d3d_mesh_patches(const Mesh& coarse, int resolut
+         auto coords = voxelize_patches_once(centered, coarse.faces, scale, resolution, patch_size);
+         if (coords.empty())
+             throw std::runtime_error("d3d_mesh_patches: no occupied patches produced");
+-        if ((int)coords.size() <= max_tokens) return coords;
++        if ((int)coords.size() <= max_tokens) {
++            // Bark & Bake: report how far the subject was shrunk to fit the patch budget.
++            printf("      [d3d %d] patch scale %.4f -> %zu patches (budget %d)\n",
++                   resolution, scale, coords.size(), max_tokens);
++            return coords;
++        }
+         if (scale < 1.0f / (float)(resolution - 1))
+             throw std::runtime_error("d3d_mesh_patches: cannot fit mesh within max_tokens");
+         scale *= 0.99f;

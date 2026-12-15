@@ -10,14 +10,15 @@ import gradio as gr
 from PIL import ImageOps
 
 from bark_and_bake.controller import Session, SessionController
+from bark_and_bake.direct3d import DIRECT3D_BACKEND
 from bark_and_bake.image_ui import ReferenceScreen
 from bark_and_bake.model_library import ModelLibrary
 from bark_and_bake.models import (
-    BackendError, Cancelled, ExportRequest, FinishingRequest, GenerationRequest, MaterialRequest, Operation,
-    PaintSettings, ShapeSettings,
+    BackendError, Cancelled, Direct3DSettings, ExportRequest, FinishingRequest, GenerationRequest, MaterialRequest,
+    Operation, PaintSettings, ShapeSettings,
 )
 from bark_and_bake.native_backend import (
-    TRELLIS_BACKEND, TRELLIS_DEFAULT_STEPS, TRELLIS_MAX_STEPS, TRELLIS_MIN_STEPS,
+    Direct3DProfile, TRELLIS_BACKEND, TRELLIS_DEFAULT_STEPS, TRELLIS_MAX_STEPS, TRELLIS_MIN_STEPS,
 )
 from bark_and_bake.notifications import notify_generation
 from bark_and_bake.reference import key_image
@@ -64,9 +65,11 @@ class MainWindow:
         report = result.report
         finish = report.get("geometry_finish", {})
         if finish.get("status") != "closed":
-            finish = report
-        preview = result.preview if report.get("previewable", True) else None
-        geometry = result.raw if finish.get("previewable", True) else None
+            finish = report.get("dense_geometry", report)
+        # A dense mesh is shown through its simplified copy; the download stays the dense file.
+        simplified = result.geometry_preview
+        preview = result.preview if report.get("previewable", True) else simplified
+        geometry = simplified or (result.raw if finish.get("previewable", True) else None)
         return preview, geometry, report, result.original, result.package, evidence, result.raw
 
     def _run(self, session, request, progress):
@@ -78,15 +81,27 @@ class MainWindow:
     def _generation_callback(self, op):
         def run(image, name, steps, guidance, seed, octree, chunks, randomize, background, paint_faces,
                 paint_steps, automatic, contour, strength, iterations, rays, bark, prompt, front, back, left,
-                right, local_model, session, native_steps=None, native_detail=False, progress=gr.Progress()):
+                right, local_model, session, native_steps=None, native_detail=False, d3d_resolution=1024,
+                d3d_budget=60_000, d3d_steps=15, d3d_guidance=4.0, d3d_trellis_steps=20, d3d_texture=1024,
+                d3d_faces=300_000, d3d_normal=True, d3d_shape=None, d3d_geometry=None, progress=gr.Progress()):
             if self.library is not None and local_model is None:
                 raise gr.Error("Choose a backend before generating.")
+            direct3d = None
+            if local_model == DIRECT3D_BACKEND:
+                try:
+                    direct3d = Direct3DSettings(
+                        int(d3d_resolution), int(d3d_budget), int(d3d_steps), float(d3d_guidance),
+                        int(d3d_trellis_steps), int(d3d_texture), 4096, int(d3d_faces), bool(d3d_normal),
+                        d3d_shape or None, d3d_geometry)
+                except (TypeError, ValueError) as error:
+                    raise gr.Error("Check the Direct3D-V3 settings.") from error
             if local_model in self.native_choices:
                 request = GenerationRequest(
                     op, image, name or "", ShapeSettings(seed=seed, randomize=randomize, remove_background=False),
                     barking=False, backend=local_model,
                     native_steps=native_steps if local_model == TRELLIS_BACKEND and op == Operation.TEXTURED else None,
                     native_detail=native_detail if local_model == TRELLIS_BACKEND and op == Operation.TEXTURED else False,
+                    direct3d=direct3d,
                 )
             else:
                 request = GenerationRequest(
@@ -111,7 +126,21 @@ class MainWindow:
                     status += " Closed geometry verified in the Geometry tab."
                 else:
                     status += f" Closed geometry unavailable: {finish['reason']}"
-            if not result.report.get("previewable", True):
+            if details := result.report.get("direct3d"):
+                limited = [stage for stage in (details.get("geometry") or {}).get("stages", [])
+                           if stage.get("budget_limited")]
+                if limited:
+                    effective = limited[-1].get("effective_resolution")
+                    reached = f" to about {effective}³ of detail" if effective else ""
+                    status += (f" The patch budget limited the {limited[-1]['resolution']}³ stage{reached}; "
+                               "raise it if VRAM allows.")
+                if details.get("reused_shape"):
+                    status += " Painted the saved shape without regenerating geometry."
+                if (details.get("paint") or {}).get("warnings"):
+                    status += " The runtime reported a fallback while painting; see Statistics."
+            if result.geometry_preview is not None:
+                status += " Geometry shows a simplified preview; its download is the dense mesh."
+            elif not result.report.get("previewable", True):
                 status += " The native GLB is available as a download; it exceeds the interactive preview budget."
             if detail := result.report.get("surface_detail"):
                 if detail["status"] != "baked":
@@ -207,10 +236,15 @@ class MainWindow:
         choices.extend((profile.name, key) for key, profile in self.native_choices.items() if key != trellis)
         return choices
 
+    def _direct3d_shapes(self):
+        return [("Generate new geometry", ""), *self.controller.storage.direct3d_shapes()]
+
     @staticmethod
     def _backend_detail(profile):
         if profile is None:
             return "Hunyuan shape and the configured 4K PBR paint worker."
+        if isinstance(profile, Direct3DProfile):
+            return profile.detail
         detail = (f"Experimental · {profile.resolution} shape/PBR field, {profile.atlas} atlas. "
                   "Uses provided alpha or removes the background during generation. "
                   "See Statistics for open edges and other mesh checks.")
@@ -242,6 +276,8 @@ class MainWindow:
         material_enabled = Operation.MATERIALS in cap.operations
         trellis_steps = None
         trellis_detail = None
+        direct3d_inputs = []
+        direct3d_available = self.library is not None and DIRECT3D_BACKEND in self.native_choices
         with gr.Blocks(title="Bark & Bake", analytics_enabled=False, delete_cache=(3600, 86400)) as ui:
             session = gr.State(value=lambda: Session(), delete_callback=self.controller.release)
 
@@ -302,6 +338,43 @@ class MainWindow:
                         key = gr.Button("Prepare alpha / green key", size="sm", visible=not cap.multi_view)
                         advice = gr.Markdown("Upload a still. A straight-alpha PNG is optional.")
                     name = gr.Textbox(label="Asset name", placeholder="Name this generation")
+                    if direct3d_available:
+                        with gr.Group(visible=default_model == DIRECT3D_BACKEND) as direct3d_options:
+                            with gr.Accordion("Direct3D-V3 settings", open=True):
+                                with gr.Row():
+                                    d3d_resolution = gr.Radio(
+                                        [("512", 512), ("1024", 1024), ("1536", 1536)], value=1024,
+                                        label="Direct3D-V3 geometry resolution",
+                                        info="Each step up runs one more 3 GB stage after the one below it.")
+                                    d3d_texture = gr.Radio([("1024", 1024), ("512", 512)], value=1024,
+                                                           label="PBR field resolution",
+                                                           info="Baked into a 4096 lossless atlas.")
+                                d3d_budget = gr.Slider(
+                                    10_000, 180_000, 60_000, step=5_000, label="Direct3D-V3 patch budget",
+                                    info="Surface patches a stage may process. A subject that needs more is "
+                                         "shrunk to fit, and the result says so. 1536 adds detail over 1024 only "
+                                         "with a much higher budget. Higher budgets need more VRAM; the model's "
+                                         "own default is 180,000.")
+                                with gr.Row():
+                                    d3d_faces = gr.Slider(50_000, 1_000_000, 300_000, step=50_000,
+                                                          label="Textured mesh triangles")
+                                    d3d_normal = gr.Checkbox(True, label="Bake a normal map from the dense surface",
+                                                             info="Keeps fine geometry visible on the lighter mesh.")
+                                with gr.Row():
+                                    d3d_steps = gr.Slider(5, 50, 15, step=1, label="Direct3D-V3 steps")
+                                    d3d_guidance = gr.Slider(1, 12, 4.0, step=.5, label="Direct3D-V3 guidance")
+                                    d3d_trellis_steps = gr.Slider(
+                                        TRELLIS_MIN_STEPS, TRELLIS_MAX_STEPS, TRELLIS_DEFAULT_STEPS, step=1,
+                                        label="TRELLIS.2 steps", info="For the coarse shell and the PBR pass.")
+                                d3d_shape = gr.Dropdown(
+                                    self._direct3d_shapes(), value="", label="Reuse a saved Direct3D-V3 shape",
+                                    info="Generate textured then paints that geometry from its own saved "
+                                         "reference, without generating a new shape.")
+                                d3d_geometry = self._image("Geometry reference · optional", height=140)
+                                gr.Markdown("A normal map or clay render of the same view can sharpen geometry. "
+                                            "Leave it empty to use the accepted reference.")
+                        direct3d_inputs = [d3d_resolution, d3d_budget, d3d_steps, d3d_guidance, d3d_trellis_steps,
+                                           d3d_texture, d3d_faces, d3d_normal, d3d_shape, d3d_geometry]
                     with gr.Row():
                         shape_btn = gr.Button("Generate shape", interactive=Operation.SHAPE in cap.operations)
                         paint_btn = gr.Button("Generate textured", variant="primary", interactive=texturing)
@@ -419,12 +492,16 @@ class MainWindow:
                 backend_controls = [model_detail, hunyuan_options, prompt]
                 trellis_controls = [control for control in (trellis_steps, trellis_detail) if control is not None]
                 backend_controls.extend(trellis_controls)
+                if direct3d_available:
+                    backend_controls.append(direct3d_options)
 
                 def show_backend(selected):
                     profile = self.native_choices.get(selected)
                     updates = [self._backend_detail(profile), gr.update(visible=profile is None),
                                gr.update(visible=profile is None and cap.text_reference)]
                     updates.extend(gr.update(visible=selected == TRELLIS_BACKEND) for _ in trellis_controls)
+                    if direct3d_available:
+                        updates.append(gr.update(visible=selected == DIRECT3D_BACKEND))
                     return updates
 
                 local_model.change(show_backend, local_model, backend_controls,
@@ -444,6 +521,12 @@ class MainWindow:
                 pref_controls["trellis_steps"] = trellis_steps
             if trellis_detail is not None:
                 pref_controls["trellis_detail"] = trellis_detail
+            if direct3d_available:
+                pref_controls.update(
+                    direct3d_resolution=d3d_resolution, direct3d_patch_budget=d3d_budget, direct3d_steps=d3d_steps,
+                    direct3d_guidance=d3d_guidance, direct3d_trellis_steps=d3d_trellis_steps,
+                    direct3d_texture_resolution=d3d_texture, direct3d_faces=d3d_faces,
+                    direct3d_normal_map=d3d_normal)
 
             def restore_settings(saved_settings):
                 if isinstance(saved_settings, list):
@@ -480,11 +563,16 @@ class MainWindow:
                               **ui_options)
 
             def refresh():
-                return (gr.update(choices=self.controller.storage.choices()),
-                        gr.update(choices=self.controller.storage.choices(textured_only=True)),
-                        gr.update(choices=self.controller.storage.choices(needs_reference=True)))
+                updates = [gr.update(choices=self.controller.storage.choices()),
+                           gr.update(choices=self.controller.storage.choices(textured_only=True)),
+                           gr.update(choices=self.controller.storage.choices(needs_reference=True))]
+                if direct3d_available:
+                    updates.append(gr.update(choices=self._direct3d_shapes()))
+                return updates
 
             reload_targets = [saved, material_asset, finishing_asset]
+            if direct3d_available:
+                reload_targets.append(d3d_shape)
             reload_saved.click(refresh, outputs=reload_targets, queue=False, api_visibility="private")
             def prepare_reference(source, page):
                 current, identity, accepted = self.controller.reference(page)
@@ -508,6 +596,10 @@ class MainWindow:
                     inputs = [*inputs, trellis_steps]
                     if trellis_detail is not None:
                         inputs.append(trellis_detail)
+                if direct3d_inputs:
+                    # Inputs are positional: hold the places of the two TRELLIS.2 controls this button lacks.
+                    holders = [gr.State(), gr.State(False)][len(inputs) - len(generation_inputs):]
+                    inputs = [*inputs, *holders, *direct3d_inputs]
                 button.click(self._generation_callback(op), inputs, [*assets, seed, workflow],
                               api_name=f"generate_{op.value}", concurrency_limit=8).then(
                                  refresh, outputs=reload_targets, queue=False, api_visibility="private",
@@ -524,7 +616,7 @@ class MainWindow:
 
             empty = [image, name, prompt, front, back, left, right, *assets, export_view, export_file,
                       material_view, material_export, material_maps, material_report, gallery, finishing_report,
-                      finishing_file]
+                      finishing_file, *direct3d_inputs[-2:]]
             mesh_panels.append(mesh_panel)
             reference_reset = reference.reset_outputs(mesh_panels) if reference else []
 
@@ -537,7 +629,10 @@ class MainWindow:
                     raise gr.Error(str(error)) from error
                 self.controller.release(page)
                 cleared = reference.cleared(mesh_panels) if reference else []
-                return Session(), gr.update(visible=False), "Ready for a new generation.", *([None] * len(empty)), *cleared
+                blank = [None] * len(empty)
+                if direct3d_inputs:
+                    blank[-2] = ""  # The reuse picker goes back to "Generate new geometry".
+                return Session(), gr.update(visible=False), "Ready for a new generation.", *blank, *cleared
 
             reset_outputs = [session, confirmation, workflow, *empty, *reference_reset]
             new.click(lambda page: clear(page, False), session, reset_outputs, queue=False, api_name="new_generation")

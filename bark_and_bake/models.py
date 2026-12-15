@@ -93,6 +93,42 @@ class PaintSettings:
 
 
 @dataclass(frozen=True)
+class Direct3DSettings:
+    """One Direct3D-V3 job. Geometry, PBR field and atlas sizes are separate on purpose."""
+
+    resolution: int = 1024
+    patch_budget: int = 60_000
+    steps: int = 15
+    guidance: float = 4.0
+    trellis_steps: int = 20
+    texture_resolution: int = 1024
+    atlas: int = 4096
+    faces: int = 300_000
+    normal_map: bool = True
+    reuse_shape: str | None = None
+    geometry_image: Image.Image | None = None
+
+    def validate(self) -> None:
+        if self.resolution not in (512, 1024, 1536):
+            raise ValueError("Choose a Direct3D-V3 geometry resolution of 512, 1024 or 1536.")
+        integer(self.patch_budget, 5_000, 180_000, "Direct3D-V3 patch budget")
+        integer(self.steps, 1, 100, "Direct3D-V3 steps")
+        guidance = self.guidance
+        if isinstance(guidance, bool) or not isinstance(guidance, (float, int)) or not 0 <= guidance <= 20:
+            raise ValueError("Direct3D-V3 guidance must be from 0 through 20.")
+        integer(self.trellis_steps, 12, 64, "TRELLIS.2 sampling steps")
+        if self.texture_resolution not in (512, 1024):
+            raise ValueError("Choose a PBR field resolution of 512 or 1024.")
+        if self.atlas not in (2048, 4096):
+            raise ValueError("Choose a 2048 or 4096 atlas.")
+        integer(self.faces, 20_000, 2_000_000, "Textured triangle target")
+        if type(self.normal_map) is not bool:
+            raise ValueError("The normal map option must be on or off.")
+        if self.reuse_shape is not None and not isinstance(self.reuse_shape, str):
+            raise ValueError("Choose a saved Direct3D-V3 shape.")
+
+
+@dataclass(frozen=True)
 class GenerationRequest:
     operation: Operation
     image: Image.Image | None
@@ -111,17 +147,21 @@ class GenerationRequest:
     backend: str = ""
     native_steps: int | None = None
     native_detail: bool = False
+    direct3d: Direct3DSettings | None = None
 
     def validate(self) -> None:
         if self.operation not in (Operation.SHAPE, Operation.TEXTURED):
             raise ValueError("Choose shape or textured generation.")
-        if len(self.views) != 4 or not (self.image or any(self.views) or (self.caption or "").strip()):
+        reusing = self.direct3d is not None and bool(self.direct3d.reuse_shape)  # Painted from its saved reference.
+        if len(self.views) != 4 or not (self.image or any(self.views) or (self.caption or "").strip() or reusing):
             raise ValueError("Supply a reference image or an enabled text prompt.")
         if self.image is not None and any(self.views):
             raise ValueError("Choose one image or the multi-view references.")
         if len(self.name) > 160 or (self.caption and len(self.caption) > 2000):
             raise ValueError("The asset name or prompt is too long.")
         self.shape.validate()
+        if self.direct3d is not None:
+            self.direct3d.validate()
         if self.operation == Operation.TEXTURED:
             self.paint.validate()
         if self.contour:
@@ -182,3 +222,4 @@ class Result:
     export: Path | None = None
     gallery: tuple[tuple[Path, str], ...] = ()
     rays: tuple[Path, ...] = ()
+    geometry_preview: Path | None = None

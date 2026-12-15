@@ -122,11 +122,30 @@ class AssetStorage:
         report = self.report(asset.directory)
         candidate = asset.directory / "reconstructed/textured_mesh.glb"
         package = asset.directory / "reconstructed/unreal_materials.zip"
+        simplified = asset.directory / "geometry_preview.glb"
         return Result(
             raw=asset.raw, preview=self.owned_file(candidate) if candidate.is_file() else asset.textured or asset.raw,
             original=asset.textured, package=self.owned_file(package) if package.is_file() else None, report=report,
             rays=self.ray_evidence(asset.directory),
+            geometry_preview=self.owned_file(simplified) if simplified.is_file() else None,
         )
+
+    def direct3d_shapes(self) -> list[tuple[str, str]]:
+        """Saved Direct3D-V3 geometry that can be painted again without regenerating it, newest first."""
+        shapes = []
+        for directory in self.root.iterdir():
+            try:
+                asset = self.lookup(directory.name)
+                resolution = int(self.report(directory)["direct3d"]["geometry"]["requested"]["resolution"])
+                if asset.raw is None:
+                    continue
+                self.owned_file(directory / "reference.png")
+                painted = " · painted" if asset.textured else ""
+                shapes.append((directory.stat().st_mtime_ns,
+                               f"{asset.name} · {resolution}³{painted} · {asset.id[:8]}", asset.id))
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        return [(label, asset_id) for _, label, asset_id in sorted(shapes, reverse=True)]
 
     def name_geometry(self, result: Result, name: str) -> None:
         raw = self.owned_file(result.raw)

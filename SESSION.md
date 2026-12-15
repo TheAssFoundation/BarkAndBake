@@ -1,5 +1,7 @@
 # Public source status
 
+**December 15 Direct3D-V3 backend (source only, not yet run on the GPU):** Added an optional fifth mesh backend: Direct3D-V3 1.1 geometry at 512, 1024 or 1536 through a separately built `trellis.cpp` v0.9.1 (`6b9d57fb`), painted by the TRELLIS.2 PBR stage. Geometry and paint are separate saved stages; a failed or cancelled paint keeps the shape, and a saved shape can be painted again without regenerating it. The app passes the patch budget explicitly (the port's default of 20,000 silently shrinks detailed subjects), verifies the runtime's log against each request, and records geometry, PBR field and atlas sizes separately. Setup, build and an offline proof script are in the [Direct3D-V3 guide](docs/direct3d-v3.md). Tests cover the adapter, runner, setup and proof against a stand-in runtime. No job has run on the RX 9070 XT, so memory estimates, speed and quality are unmeasured and TRELLIS.2 stays the default. Meshy 7 was checked first and has no downloadable weights.
+
 **Arch install repair:** Bundle the pinned Gradio frontend privately in the
 AUR package so installation is independent of Gradio's source package and its
 full optional-model test suite. Keep the web server's local Host and Origin
