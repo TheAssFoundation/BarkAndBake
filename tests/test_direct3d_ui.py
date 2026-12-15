@@ -252,6 +252,27 @@ class Direct3DInterfaceTests(unittest.TestCase):
         self.assertFalse(shown["TRELLIS.2 sampling steps"]["visible"])
         self.assertIn("Direct3D-V3 1.1 geometry", switch.fn(DIRECT3D_BACKEND)[0])
 
+    def test_patch_budget_slider_stops_at_what_the_free_vram_can_hold(self):
+        with patch("bark_and_bake.ui.free_vram_mib", return_value=13_204):
+            capped = MainWindow._budget_limit(120_000)
+            kept = MainWindow._budget_limit(40_000)
+        self.assertEqual((capped["maximum"], capped["value"], kept["value"]), (85_000, 85_000, 40_000))
+        self.assertIn("85,000", capped["info"])
+        self.assertIn("13,204 MiB", capped["info"])
+        with patch("bark_and_bake.ui.free_vram_mib", return_value=4_000):
+            starved = MainWindow._budget_limit(60_000)
+        self.assertEqual((starved["maximum"], starved["value"]), (10_000, 10_000))
+        self.assertIn("Not enough VRAM", starved["info"])
+        with patch("bark_and_bake.ui.free_vram_mib", return_value=None):  # No readable counter: leave the full range.
+            unknown = MainWindow._budget_limit(60_000)
+        self.assertEqual(unknown["maximum"], 180_000)
+        self.assertNotIn("value", unknown)
+        ui = self.window().build()
+        slider = self.component(ui, LABELS["d3d_budget"])
+        wired = [event for event in ui.fns.values() if getattr(event.fn, "__name__", "") == "_budget_limit"]
+        self.assertEqual(len(wired), 2)  # When the page loads and when the backend is chosen.
+        self.assertTrue(all(event.outputs == [slider] for event in wired))
+
     def test_new_generation_clears_the_reuse_choice_and_the_geometry_reference(self):
         ui = self.window().build()
         reset = self.event(ui, "new_generation")

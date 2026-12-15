@@ -18,7 +18,8 @@ from unittest.mock import patch
 from PIL import Image
 
 from bark_and_bake.direct3d import (
-    Direct3DLog, check_models, geometry_summary, glb_asset, gpu_working_mib, host_working_mib, required_files, verify,
+    Direct3DLog, check_models, free_vram_mib, geometry_summary, glb_asset, gpu_working_mib, host_working_mib,
+    largest_patch_budget, required_files, verify,
 )
 from bark_and_bake.gguf_meta import read_gguf
 from bark_and_bake.models import BackendError, Cancelled, Direct3DSettings, GenerationRequest, Operation
@@ -151,6 +152,37 @@ class SettingsTests(unittest.TestCase):
         request = GenerationRequest(Operation.SHAPE, Image.new("RGB", (8, 8)), direct3d=Direct3DSettings(steps=0))
         with self.assertRaises(ValueError):
             request.validate()
+
+    def test_largest_budget_is_the_most_the_free_vram_admits(self):
+        # 16,304 MiB card with 3,100 MiB in use: 13,204 free, 2,048 kept for the desktop.
+        ceiling = largest_patch_budget(13_204)
+        self.assertEqual(ceiling, 85_000)
+        self.assertLessEqual(gpu_working_mib("geometry", Direct3DSettings(patch_budget=ceiling)) + 2048, 13_204)
+        self.assertGreater(gpu_working_mib("geometry", Direct3DSettings(patch_budget=ceiling + 5_000)) + 2048, 13_204)
+        self.assertEqual(largest_patch_budget(64_000), 180_000)  # Never above what the model supports.
+        self.assertEqual(largest_patch_budget(8_192), 25_000)  # The 6,144 MiB floor of the estimate just fits.
+        self.assertEqual(largest_patch_budget(8_000), 0)  # Not even the smallest job fits.
+        self.assertEqual(largest_patch_budget(13_204, reserve=4096), 60_000)
+        with patch.dict(os.environ, {"BARK_DIRECT3D_KIB_PER_PATCH": "50"}):  # A measured, lower cost admits more.
+            self.assertEqual(largest_patch_budget(13_204), 150_000)
+
+    def test_free_vram_comes_from_the_single_amd_card_or_is_unknown(self):
+        with TemporaryDirectory() as folder:
+            drm = Path(folder)
+            self.assertIsNone(free_vram_mib(drm))
+            device = drm / "card1/device"
+            device.mkdir(parents=True)
+            (device / "vendor").write_text("0x1002\n")
+            (device / "mem_info_vram_used").write_text(str(3100 * 1024**2))
+            (device / "mem_info_vram_total").write_text(str(16_304 * 1024**2))
+            self.assertEqual(free_vram_mib(drm), 13_204)
+            other = drm / "card0/device"
+            other.mkdir(parents=True)
+            (other / "vendor").write_text("0x8086\n")
+            (other / "mem_info_vram_used").write_text("0")
+            self.assertEqual(free_vram_mib(drm), 13_204)
+            (device / "mem_info_vram_used").write_text("garbage")
+            self.assertIsNone(free_vram_mib(drm))
 
     def test_memory_estimates_grow_with_the_patch_budget_and_resolution(self):
         low, high = Direct3DSettings(patch_budget=20_000), Direct3DSettings(patch_budget=120_000)

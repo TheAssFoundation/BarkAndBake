@@ -10,7 +10,7 @@ import gradio as gr
 from PIL import ImageOps
 
 from bark_and_bake.controller import Session, SessionController
-from bark_and_bake.direct3d import DIRECT3D_BACKEND
+from bark_and_bake.direct3d import BUDGET_MAX, DIRECT3D_BACKEND, desktop_reserve_mib, free_vram_mib, largest_patch_budget
 from bark_and_bake.image_ui import ReferenceScreen
 from bark_and_bake.model_library import ModelLibrary
 from bark_and_bake.models import (
@@ -235,6 +235,24 @@ class MainWindow:
         choices.extend((labels.get(key, label), key) for label, key in self.library.choices())
         choices.extend((profile.name, key) for key, profile in self.native_choices.items() if key != trellis)
         return choices
+
+    @staticmethod
+    def _budget_limit(current=60_000):
+        """Cap the patch budget at what the free VRAM can hold. ROCm cannot spill into system memory."""
+        free = free_vram_mib()
+        if free is None:
+            return gr.update(maximum=BUDGET_MAX)
+        ceiling = largest_patch_budget(free)
+        room = (f"{free:,} MiB of VRAM is free right now and {desktop_reserve_mib():,} MiB stays with the desktop")
+        if ceiling < 10_000:
+            return gr.update(maximum=10_000, value=10_000,
+                             info=f"Not enough VRAM for Direct3D-V3 at the moment: {room}. Close GPU-heavy apps "
+                                  "and reload the page.")
+        return gr.update(
+            maximum=ceiling, value=min(int(current or 60_000), ceiling),
+            info=f"Surface patches a stage may process; more patches keep more detail. The slider stops at "
+                 f"{ceiling:,} because {room}. A subject that needs more is shrunk to fit, and the result says so. "
+                 "1536 adds detail over 1024 only with a much higher budget.")
 
     def _direct3d_shapes(self):
         return [("Generate new geometry", ""), *self.controller.storage.direct3d_shapes()]
@@ -504,6 +522,9 @@ class MainWindow:
                         updates.append(gr.update(visible=selected == DIRECT3D_BACKEND))
                     return updates
 
+                if direct3d_available:  # Free VRAM changes; measure it again whenever the backend is chosen.
+                    local_model.change(self._budget_limit, d3d_budget, d3d_budget, queue=False,
+                                       api_visibility="private")
                 local_model.change(show_backend, local_model, backend_controls,
                                    queue=False, api_visibility="private")
 
@@ -545,6 +566,9 @@ class MainWindow:
 
             restored = ui.load(restore_settings, preferences, list(pref_controls.values()), api_visibility="private",
                                queue=False, show_progress="hidden")
+            if direct3d_available:  # A remembered budget may be more than the VRAM free today.
+                restored.then(self._budget_limit, d3d_budget, d3d_budget, queue=False, api_visibility="private",
+                              show_progress="hidden")
             gr.on([component.input for component in pref_controls.values()], lambda **settings: settings,
                   inputs_kwargs=pref_controls, outputs=preferences, queue=False, api_visibility="private",
                   show_progress="hidden", trigger_mode="always_last")

@@ -125,6 +125,38 @@ def gpu_working_mib(kind, settings) -> int:
     return 9216 if settings.texture_resolution == 1024 else 8192
 
 
+BUDGET_STEP, BUDGET_MAX = 5_000, 180_000
+
+
+def desktop_reserve_mib() -> int:
+    return max(2048, int(os.environ.get("HUNYUAN_VRAM_RESERVE_MIB", "2048")))
+
+
+def largest_patch_budget(free_mib, reserve=None) -> int:
+    """The largest patch budget the geometry admission check would accept with this much VRAM free, or 0.
+
+    ROCm pins its memory in VRAM and cannot spill into system memory, so a budget beyond this cannot run.
+    """
+    room = free_mib - (desktop_reserve_mib() if reserve is None else reserve)
+    if room < 6144:
+        return 0
+    per_patch = float(os.environ.get("BARK_DIRECT3D_KIB_PER_PATCH", "87"))
+    return min(BUDGET_MAX, int((room - 3600) * 1024 / per_patch) // BUDGET_STEP * BUDGET_STEP)
+
+
+def free_vram_mib(drm=Path("/sys/class/drm")):
+    """Free VRAM on the one AMD card, desktop use included, or None when it cannot be read."""
+    cards = {path.resolve() for path in drm.glob("card*/device/mem_info_vram_used")}
+    try:
+        cards = [path for path in cards if path.with_name("vendor").read_text().strip() == "0x1002"]
+        if len(cards) != 1:
+            return None
+        used, total = int(cards[0].read_text()), int(cards[0].with_name("mem_info_vram_total").read_text())
+    except (OSError, ValueError):
+        return None
+    return max(0, total - used) // MIB
+
+
 def host_working_mib(settings, textured=True) -> int:
     """System RAM the worker must be admitted with. The runtime parks activations and skip tensors in RAM."""
     base = {512: 12, 1024: 16, 1536: 24}[settings.resolution] * 1024

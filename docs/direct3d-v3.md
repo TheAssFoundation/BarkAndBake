@@ -118,6 +118,8 @@ The runtime keeps one stage model on the GPU, runs one transformer block at a ti
 | VRAM, paint | 9,216 MiB at a 1024 field, 8,192 MiB at 512 |
 | System RAM | 12, 16 or 24 GiB for 512, 1024 or 1536, plus 1 MiB per 16 budgeted patches, plus 2 GiB for a textured job above 512 |
 
+ROCm pins its memory in VRAM and cannot spill into system memory, so the patch budget slider stops at the largest budget the VRAM free at that moment admits. It is measured when the page loads and when you choose the backend.
+
 These are estimates, not measurements. Once the proof has measured a stage, set `BARK_DIRECT3D_KIB_PER_PATCH` in the launch environment to the measured value to admit larger budgets.
 
 ## Prove it offline
