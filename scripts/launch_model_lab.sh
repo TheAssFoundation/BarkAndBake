@@ -11,6 +11,7 @@ if [[ "${1:-}" == "--help" ]]; then
         'Use BARK_MODELS to override the local models folder (default: ./models).' \
         'Supply --backend-root, --backend-python, --real-esrgan and --native-cli.' \
         'Optionally supply --trellis-detail-cli for the TRELLIS.2 Surface Detail preset.' \
+        'Direct3D-V3 is enabled when its runtime is installed; set BARK_DIRECT3D_CLI to use another path.' \
         'See docs/model-lab.md for the weights and launch example.'
     exit 0
 fi
@@ -19,6 +20,12 @@ if [[ ! -d "$models" ]]; then
         "$models" "$python" "$models" >&2
     exit 1
 fi
+# The optional Direct3D-V3 runtime is used when scripts/build_direct3d_cli.sh has installed it.
+direct3d_cli="${BARK_DIRECT3D_CLI:-$HOME/.local/opt/bark-and-bake-native-rocm-v0.9.1-direct3d/trellis-cli}"
+direct3d_args=()
+if [[ -x "$direct3d_cli" ]]; then
+    direct3d_args=(--direct3d-cli "$direct3d_cli")
+fi
 exec "$python" -m bark_and_bake --model-library "$models" --port 7872 \
     --save-dir "$HOME/.local/share/bark-and-bake-model-lab/assets" \
-    --state-dir "$HOME/.local/state/bark-and-bake-model-lab" "$@"
+    --state-dir "$HOME/.local/state/bark-and-bake-model-lab" "${direct3d_args[@]}" "$@"

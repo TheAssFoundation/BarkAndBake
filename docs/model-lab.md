@@ -72,6 +72,10 @@ Pass `--trellis-detail-cli "$PWD/trellis-surface-detail/build/trellis-cli"` to t
 
 The local tests built the ROCm CLI, passed the sparse PBR, tangent-frame and UV preset controls, and booted the frontend on a separate port without loading model weights. On a procedural engraved panel, CPU 4K replay recovered 3,653,266 target texels and recorded 1,747,524 still unresolved before inpaint. Both exports kept the same mesh, and the detail GLB checked with three embedded 4K PNGs. In a separate pair of CPU decimation runs from a 522,242-face panel, the 300k and 450k targets retained 298,628 and 428,408 faces. Five orthographic ray comparisons kept the panel silhouette and roughly halved depth RMSE against the dense source. These controls isolate the bake and decimation; they do not measure real-image capture quality or time on complex generated meshes.
 
+## Direct3D-V3 (optional, experimental)
+
+A fifth backend generates geometry with Direct3D-V3 1.1 at 512, 1024 or 1536 and paints it with the TRELLIS.2 PBR stage. It needs five more pinned files (11.5 GB) and its own `trellis.cpp` v0.9.1 build; the v0.8.1 and Surface Detail runtimes stay as they are. The [Direct3D-V3 guide](direct3d-v3.md) covers the download, the build, the settings, memory and an offline proof. It has not been measured on hardware yet, so TRELLIS.2 remains the default.
+
 ## Put your weights in `models/`
 
 The repo provides the frontend and setup scripts. Obtain all weights and runtimes separately; see the [attribution and license inventory](application-licenses.md#separately-installed-models-and-runtimes). Initialize the local layout:

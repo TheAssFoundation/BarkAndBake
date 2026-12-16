@@ -209,7 +209,8 @@ class SessionController:
             page = self._page(session)
             self._idle(page)
             self._recheck_cleanup(page)
-            if isinstance(request, GenerationRequest) and page.reference:
+            reusing = isinstance(request, GenerationRequest) and request.direct3d and request.direct3d.reuse_shape
+            if isinstance(request, GenerationRequest) and page.reference and not reusing:
                 if not page.accepted:
                     raise BackendError("Accept the reviewed reference before starting mesh generation.")
                 image = page.prepared.copy() if page.prepared is not None else page.reference.image()

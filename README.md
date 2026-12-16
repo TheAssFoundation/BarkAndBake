@@ -33,6 +33,7 @@ The Linux community gets a better inference pipeline because one developer refus
 | **Hunyuan3D 2.1** | Hunyuan shape and 4K PBR paint via the compatible ROCm worker. |
 | **Hunyuan3D-2mini** | Mini geometry with the Hunyuan3D 2.1 paint stage. |
 | **Pixal3D Q8** · experimental | Native ROCm shape and PBR bake with 1024 geometry and material sampling and a 4K atlas, like TRELLIS.2. |
+| **Direct3D-V3 1.1** · experimental | Optional. Native ROCm geometry at 512, 1024 or 1536, painted by the TRELLIS.2 PBR stage. Keeps the dense mesh and can repaint a saved shape. See the [Direct3D-V3 guide](docs/direct3d-v3.md); it has not been measured on hardware yet. |
 
 - **Follow the job:** Native runs show live stages and sampler steps. You can cancel your own job and get a desktop notification when generation finishes.
 - **See what is using memory:** The worker checks available RAM and VRAM before inference. When an otherwise viable native job is blocked by occupied VRAM, the error shows the shortfall and the largest GPU users Linux can identify.
@@ -117,6 +118,7 @@ Local landmark correction reduced known damaged-mesh held-out 3D RMSE by 54.6%, 
 - **Bark & Bake contributors:** The independently authored source is [GPL-3.0-only](LICENSES/GPL-3.0-only.txt), as marked by its SPDX headers. The Assman turntable is part of the historical showcase.
 - **Tencent Hunyuan:** [Hunyuan3D 2.1](https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1) ([technical report](https://arxiv.org/abs/2506.15442)) and [Hunyuan3D-2mini](https://huggingface.co/tencent/Hunyuan3D-2mini) use their respective Tencent Hunyuan community licenses.
 - **Microsoft Research, TencentARC, and Piotr Wilkin:** [TRELLIS.2](https://github.com/microsoft/TRELLIS.2) and [Pixal3D](https://github.com/TencentARC/Pixal3D) release their original code and checkpoints under MIT. The native ROCm adapter uses Wilkin’s [MIT-licensed `trellis.cpp`](https://github.com/pwilkin/trellis.cpp/tree/v0.8.1).
+- **DreamTech and the Direct3D-V3 authors:** the optional [Direct3D-V3](https://github.com/DreamTechAI/Direct3D-V3) backend uses their MIT-licensed code and 1.1 weights through a separate `trellis.cpp` v0.9.1 build. Its DINOv3 ViT-H/16+ encoder falls under Meta’s DINOv3 License.
 - **Meta and the BiRefNet contributors:** The native image encoder uses [Meta’s DINOv3 License](https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md), while the optional [BiRefNet](https://github.com/ZhengPeng7/BiRefNet) matte model uses MIT. A GGUF conversion retains the original checkpoint’s terms.
 
 The [full attribution and license inventory](docs/application-licenses.md) credits the GGUF converters and links to upstream notices. The inference backends and weights are obtained separately.

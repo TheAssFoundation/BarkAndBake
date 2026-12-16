@@ -16,6 +16,7 @@ from time import monotonic
 import numpy as np
 from PIL import Image
 
+from bark_and_bake.direct3d import RUNTIME_COMMIT, Direct3DLog, geometry_summary, glb_asset, verify
 from bark_and_bake.guarded_job import read_record
 from bark_and_bake.native_progress import NativeProgress
 from hy3dpaint.host_memory import MIB, ResourceLimit, required_worker_scope
@@ -28,6 +29,10 @@ NORMAL_STATS = re.compile(r"  normal bake: (\d+) texels \((\d+) no facing shell 
 NATIVE_GLB_LIMIT = 1024 * MIB
 PREVIEW_GLB_LIMIT = 192 * MIB
 TOPOLOGY_ELEMENT_LIMIT = 2_000_000
+DENSE_GLB_LIMIT = 4096 * MIB  # An unsimplified Direct3D-V3 surface; viewers get the simplified preview.
+CLAY_PREVIEW_FACES = 600_000
+CLAY_PREVIEW_GRIDS = (384, 320, 256, 208, 160, 128, 96, 64, 48, 32, 24, 16, 12, 8)
+STAGE_LABELS = {"geometry": "Geometry", "paint": "Painting"}
 
 
 def surface_detail_report(log_path, normal_map):
@@ -124,13 +129,14 @@ def topology_report(vertices, faces):
     }
 
 
-def mesh_report(path, atlas):
+def mesh_report(path, atlas, limit=None):
     reports = {}
+    limit = NATIVE_GLB_LIMIT if limit is None else limit
     with path.open("rb") as stream:
         actual_size = os.fstat(stream.fileno()).st_size
-        if actual_size > NATIVE_GLB_LIMIT:
+        if actual_size > limit:
             raise ValueError(f"The native GLB is {actual_size / MIB:,.0f} MiB; "
-                             f"generated GLBs are limited to {NATIVE_GLB_LIMIT // MIB:,} MiB.")
+                             f"generated GLBs are limited to {limit // MIB:,} MiB.")
         magic, version, size = struct.unpack("<4sII", stream.read(12))
         length, kind = struct.unpack("<I4s", stream.read(8))
         if (magic != b"glTF" or version != 2 or size != actual_size or length + 28 > size
@@ -308,10 +314,246 @@ def execute(record, folder):
         (control / "active").unlink(missing_ok=True)
 
 
+def _triangles(stream):
+    """Every triangle of a self-contained GLB as (vertices, faces), read through memory maps."""
+    size = os.fstat(stream.fileno()).st_size
+    magic, version, declared = struct.unpack("<4sII", stream.read(12))
+    length, kind = struct.unpack("<I4s", stream.read(8))
+    if magic != b"glTF" or version != 2 or declared != size or kind != b"JSON" or not 0 < length <= 16 * MIB:
+        raise ValueError("The GLB has an invalid header.")
+    data = json.loads(stream.read(length))
+    bin_size, bin_kind = struct.unpack("<I4s", stream.read(8))
+    bin_start = stream.tell()
+    if bin_kind != b"BIN\x00" or bin_start + bin_size != size:
+        raise ValueError("The GLB needs an embedded binary buffer.")
+    vertices, faces, offset = [], [], 0
+    for primitive in (item for mesh in data["meshes"] for item in mesh["primitives"]):
+        if primitive.get("mode", 4) != 4:
+            continue
+        points = read_accessor(stream, data, bin_start, bin_size, primitive["attributes"]["POSITION"], "VEC3", 3)
+        indices = read_accessor(stream, data, bin_start, bin_size, primitive["indices"], "SCALAR", 1)
+        vertices.append(points.reshape(-1, 3))
+        faces.append(indices.reshape(-1, 3).astype(np.int64) + offset)
+        offset += len(vertices[-1])
+    if not faces:
+        raise ValueError("The GLB has no triangle mesh.")
+    return np.concatenate(vertices), np.concatenate(faces)
+
+
+def _write_geometry_glb(path, vertices, faces):
+    vertices = np.ascontiguousarray(vertices, dtype="<f4")
+    faces = np.ascontiguousarray(faces, dtype="<u4")
+    data = json.dumps({
+        "asset": {"version": "2.0", "generator": "Bark & Bake simplified preview"},
+        "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+        "buffers": [{"byteLength": vertices.nbytes + faces.nbytes}],
+        "bufferViews": [{"buffer": 0, "byteLength": vertices.nbytes},
+                        {"buffer": 0, "byteOffset": vertices.nbytes, "byteLength": faces.nbytes}],
+        "accessors": [{"bufferView": 0, "componentType": 5126, "count": len(vertices), "type": "VEC3",
+                       "min": vertices.min(axis=0).tolist(), "max": vertices.max(axis=0).tolist()},
+                      {"bufferView": 1, "componentType": 5125, "count": faces.size, "type": "SCALAR"}],
+    }).encode()
+    data += b" " * (-len(data) % 4)
+    binary = vertices.nbytes + faces.nbytes
+    with path.open("wb") as output:
+        output.write(struct.pack("<4sII", b"glTF", 2, 28 + len(data) + binary))
+        output.write(struct.pack("<I4s", len(data), b"JSON") + data + struct.pack("<I4s", binary, b"BIN\x00"))
+        output.write(vertices.tobytes())
+        output.write(faces.tobytes())
+
+
+def clay_preview(source, target, *, budget=CLAY_PREVIEW_FACES):
+    """Write a lightweight copy of a dense mesh for the 3D viewer by merging vertices on a grid.
+
+    The dense file stays as the runtime wrote it. This copy is for looking, not for export.
+    """
+    with source.open("rb") as stream:
+        vertices, faces = _triangles(stream)
+        source_faces = len(faces)
+        if source_faces <= budget:
+            _write_geometry_glb(target, vertices, faces)
+            return {"faces": source_faces, "source_faces": source_faces, "grid": None}
+        low = vertices.min(axis=0)
+        extent = max(float((vertices.max(axis=0) - low).max()), 1e-9)
+        unit = (vertices - low) / extent
+        for grid in CLAY_PREVIEW_GRIDS:
+            cells = np.minimum((unit * grid).astype(np.int64), grid - 1)
+            keys = (cells[:, 0] * grid + cells[:, 1]) * grid + cells[:, 2]
+            _, cluster = np.unique(keys, return_inverse=True)
+            cluster = cluster.reshape(-1)
+            merged = cluster[faces]
+            merged = merged[(merged[:, 0] != merged[:, 1]) & (merged[:, 1] != merged[:, 2])
+                            & (merged[:, 0] != merged[:, 2])]
+            count = int(cluster.max()) + 1
+            if len(merged) and count < 1 << 21:  # Drop triangles that now coincide.
+                ordered = np.sort(merged, axis=1).astype(np.uint64)
+                _, first = np.unique((ordered[:, 0] << 42) | (ordered[:, 1] << 21) | ordered[:, 2], return_index=True)
+                merged = merged[np.sort(first)]
+            if 0 < len(merged) <= budget:
+                members = np.bincount(cluster, minlength=count)
+                centers = np.stack([np.bincount(cluster, weights=vertices[:, axis], minlength=count)
+                                    for axis in range(3)], axis=1) / members[:, None]
+                used, compact = np.unique(merged, return_inverse=True)
+                _write_geometry_glb(target, centers[used], compact.reshape(-1, 3))
+                return {"faces": len(merged), "source_faces": source_faces, "grid": grid}
+    raise ValueError("The dense mesh could not be simplified for preview.")
+
+
+def _run_stage(stage, folder, counter, total, reserve, scope, tracker, telemetry, peak):
+    """Run one runtime process under the VRAM guard. Returns (exit code, peak VRAM in bytes)."""
+    log_path = folder / f"native-{stage['name']}.log"
+    prefix = "" if stage["name"] == "geometry" else "paint: "
+    clock = monotonic()
+
+    def forward_log(stream):
+        block = stream.read(64 * 1024)
+        if block:
+            sys.stdout.buffer.write(block)
+            sys.stdout.flush()
+            tracker.feed(block)
+            for name in tracker.seen:  # Every stage the runtime reported gets a row, however brief.
+                telemetry.setdefault(prefix + name, {"seconds": 0., "peak_pci_vram_mib": 0, "peak_worker_ram_mib": 0})
+
+    def sample(used):
+        nonlocal clock
+        entry = telemetry.setdefault(prefix + tracker.stage,
+                                     {"seconds": 0., "peak_pci_vram_mib": 0, "peak_worker_ram_mib": 0})
+        now = monotonic()
+        entry["seconds"] += now - clock
+        clock = now
+        entry["peak_pci_vram_mib"] = max(entry["peak_pci_vram_mib"], used // MIB)
+        try:
+            resident = int((scope / "memory.current").read_text()) // MIB
+            entry["peak_worker_ram_mib"] = max(entry["peak_worker_ram_mib"], resident)
+        except (OSError, ValueError):
+            pass
+
+    with (log_path.open("wb") as output, log_path.open("rb") as stream,
+          subprocess.Popen(stage["command"], stdout=output, stderr=subprocess.STDOUT) as child):
+        try:
+            while child.poll() is None:
+                forward_log(stream)
+                used = int(counter.read_text())
+                peak = max(peak, used)
+                sample(used)
+                if total - used < reserve:
+                    raise ResourceLimit(
+                        f"Stopped {STAGE_LABELS[stage['name']].lower()} to protect the desktop VRAM reserve "
+                        f"during {prefix}{tracker.stage}: {max(0, total - used) // MIB:,} MiB free of "
+                        f"{total // MIB:,} MiB, reserve {reserve // MIB:,} MiB.")
+                try:
+                    child.wait(timeout=.25)
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+            forward_log(stream)
+            while stream.peek(1):
+                forward_log(stream)
+    for entry in telemetry.values():
+        entry["seconds"] = round(entry["seconds"], 1)
+    return child.returncode, peak
+
+
+def _failure_lines(log_path, limit=6):
+    """The last meaningful lines of a runtime log, without sampler progress."""
+    with log_path.open("rb") as log:
+        log.seek(max(0, log_path.stat().st_size - 16 * 1024))
+        lines = [line.strip() for line in log.read().decode(errors="replace").replace("\r", "\n").split("\n")]
+    kept = [line for line in lines if line and "[flow] [" not in line and "] step " not in line]
+    return " | ".join(kept[-limit:])[:1200]
+
+
+def execute_stages(record, folder):
+    """Run a multi-process native job. Each finished stage is checked and written to disk before the next starts."""
+    scope, control, _, maximum, _ = required_worker_scope()
+    host_working = record["host_working_mib"]
+    if maximum < host_working * MIB:
+        raise ResourceLimit(f"Not enough admitted system RAM: {maximum // MIB:,} MiB for the worker; "
+                            f"these settings need {host_working:,} MiB.")
+    counter = amd_counter()
+    total = int(counter.with_name("mem_info_vram_total").read_text())
+    reserve = max(2048, int(os.environ.get("HUNYUAN_VRAM_RESERVE_MIB", "2048"))) * MIB
+    progress = folder / "progress.json"
+
+    def update(fraction, description):
+        write_json(progress, {"fraction": fraction, "description": description})
+
+    stages = record["stages"]
+    spans = ((.04, .92),) if len(stages) == 1 else ((.04, .60), (.62, .92))
+    started = monotonic()
+    peak = 0
+    telemetry, details, meshes, runtime = {}, {"geometry": None, "paint": None, "commands": {}}, {}, None
+    update(.03, "Starting the Direct3D-V3 worker")
+    (control / "active").touch()
+    try:
+        for stage, span in zip(stages, spans):
+            name, label = stage["name"], STAGE_LABELS[stage["name"]]
+            used = int(counter.read_text())
+            free, working = max(0, total - used), stage["gpu_working_mib"] * MIB
+            if free < reserve + working:
+                raise ResourceLimit(f"{label} can't start. " + vram_admission_error(counter, total, free, working, reserve))
+            tracker = Direct3DLog(name, update, span)
+            code, peak = _run_stage(stage, folder, counter, total, reserve, scope, tracker, telemetry, max(peak, used))
+            if code:
+                write_json(folder / "response.json", {
+                    "error": f"Direct3D-V3 {label.lower()} failed (exit {code}): "
+                             f"{_failure_lines(folder / f'native-{name}.log')}"})
+                return code
+            verify(name, tracker.facts, stage["requested"])
+            output = folder / stage["output"]
+            mesh = meshes[name] = mesh_report(output, stage.get("atlas"),
+                                              DENSE_GLB_LIMIT if name == "geometry" else None)
+            extras = glb_asset(output).get("extras") or {}
+            if extras.get("backend") == "cpu":
+                raise ValueError("The Direct3D-V3 runtime is a CPU-only build. GPU inference is required; "
+                                 "rebuild it with ROCm (scripts/build_direct3d_cli.sh).")
+            runtime = runtime or {"commit": extras.get("commit"), "pinned_commit": RUNTIME_COMMIT,
+                                  "matches_pin": extras.get("commit") == RUNTIME_COMMIT,
+                                  "build_backend": extras.get("backend"), "modified": bool(extras.get("dirty")),
+                                  "build": extras.get("build")}
+            facts = {key: value for key, value in tracker.facts.items() if key != "finished"}
+            if name == "geometry":
+                facts["stages"] = geometry_summary(tracker.facts)
+            details[name] = {"requested": stage["requested"], **facts}
+            details["commands"][name] = stage["command"]
+            checkpoint = {"version": 1, "stage": name, "mesh": mesh, "details": details[name], "runtime": runtime,
+                          "command": stage["command"]}
+            if name == "geometry" and record.get("preview"):
+                update(span[1], "Prepare a lightweight preview of the dense mesh")
+                try:
+                    checkpoint["preview"] = clay_preview(output, folder / "geometry_preview.glb")
+                except (OSError, ValueError, MemoryError, struct.error, KeyError, IndexError, TypeError) as error:
+                    checkpoint["preview"] = {"unavailable": str(error)[:240]}
+                details[name]["preview"] = checkpoint["preview"]
+            write_json(folder / f"stage-{name}.json", checkpoint)
+        update(.96, "Check the meshes and material maps")
+        report = dict(meshes["paint" if "paint" in meshes else "geometry"])
+        if len(meshes) == 2:
+            report["dense_geometry"] = meshes["geometry"]
+        report.update(direct3d={**details, "runtime": runtime}, resource_stages=telemetry,
+                      time_seconds=monotonic() - started, peak_sampled_pci_vram_mib=peak // MIB,
+                      worker_ram_peak_mib=int((scope / "memory.peak").read_text()) // MIB)
+        write_json(folder / "response.json", {"result": [report]})
+        return 0
+    finally:
+        (control / "active").unlink(missing_ok=True)
+
+
 def main():
     request = Path(sys.argv[1])
     try:
-        return execute(read_record(request, 32 * 1024), request.parent)
+        record = read_record(request, 64 * 1024)
+        if "stages" in record:
+            return execute_stages(record, request.parent)
+        return execute(record, request.parent)
     except (OSError, ResourceLimit, ValueError, struct.error, KeyError, IndexError, TypeError) as error:
         write_json(request.parent / "response.json", {"error": str(error)})
         return 1
