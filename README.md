@@ -122,3 +122,7 @@ Local landmark correction reduced known damaged-mesh held-out 3D RMSE by 54.6%, 
 - **Meta and the BiRefNet contributors:** The native image encoder uses [Meta’s DINOv3 License](https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md), while the optional [BiRefNet](https://github.com/ZhengPeng7/BiRefNet) matte model uses MIT. A GGUF conversion retains the original checkpoint’s terms.
 
 The [full attribution and license inventory](docs/application-licenses.md) credits the GGUF converters and links to upstream notices. The inference backends and weights are obtained separately.
+
+## GitHub metrics
+
+[![TheAssFoundation GitHub metrics](https://raw.githubusercontent.com/TheAssFoundation/ass-reconnect/refs/heads/metrics/metrics.svg)](https://github.com/TheAssFoundation)
